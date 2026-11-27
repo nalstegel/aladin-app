@@ -13,6 +13,9 @@ class _FakeSyncStore implements DataStore {
   AppState? _saved;
   final _controller = StreamController<AppState>.broadcast();
 
+  /// Kolikokrat je Repository začel poslušati bazo.
+  int watchCount = 0;
+
   /// Koliko zapisov v bazo se je zgodilo — prejeta sprememba z drugega
   /// telefona ne sme sprožiti novega zapisa.
   int saveCount = 0;
@@ -21,7 +24,7 @@ class _FakeSyncStore implements DataStore {
   Future<AppState?> load() async => _saved;
 
   @override
-  Future<void> save(AppState state) async {
+  Future<void> save(AppState state, {AppState? previous}) async {
     saveCount++;
     _saved = state;
   }
@@ -30,7 +33,13 @@ class _FakeSyncStore implements DataStore {
   Future<void> clear() async => _saved = null;
 
   @override
-  Stream<AppState> watch() => _controller.stream;
+  Stream<AppState> watch() {
+    watchCount++;
+    return _controller.stream;
+  }
+
+  /// Firestore ob napaki poslušalca zaklene — simulira to.
+  void pushError(Object error) => _controller.addError(error);
 
   /// Simulira posnetek, kot ga pošlje Firestore: brez `currentUserId`,
   /// ker je ta stvar posamezne naprave.
@@ -110,5 +119,49 @@ void main() {
 
     // Zapis nazaj bi pomenil, da si telefoni brez konca podajajo posnetke.
     expect(store.saveCount, before);
+  });
+
+  test('mrtev poslušalec se ob ponovni prijavi postavi znova', () async {
+    expect(store.watchCount, 1);
+
+    // Po odjavi pravila zavrnejo branje in Firestore poslušalca zapre.
+    store.pushError(Exception('permission-denied'));
+    await Future<void>.delayed(Duration.zero);
+
+    repo.bindAuthUser(uid: 'u-marko', email: 'marko@example.si');
+    expect(store.watchCount, 2,
+        reason: 'brez tega telefon do ponovnega zagona ne vidi sprememb');
+
+    store.pushRemote(_asRemote(
+      repo.state,
+      customers: [
+        ...repo.state.customers,
+        Customer(
+          id: 'c-po-prijavi',
+          type: CustomerType.private,
+          name: 'Po Prijavi',
+          createdAt: DateTime.now(),
+        ),
+      ],
+    ));
+    await Future<void>.delayed(Duration.zero);
+    expect(repo.state.customer('c-po-prijavi')?.name, 'Po Prijavi');
+  });
+
+  test('mrtev poslušalec se po premoru postavi znova tudi brez prijave',
+      () async {
+    final fast = Repository(
+      store,
+      watchRetryDelay: const Duration(milliseconds: 20),
+    );
+    await fast.init();
+    fast.setCurrentUser('u-marko');
+    final before = store.watchCount;
+
+    store.pushError(Exception('permission-denied'));
+    await Future<void>.delayed(const Duration(milliseconds: 80));
+
+    expect(store.watchCount, before + 1);
+    fast.dispose();
   });
 }

@@ -279,9 +279,10 @@ Two things in that code are load-bearing — read before changing it:
   would log the employee out and bounce them to the user picker.
 
 `test/sync_test.dart` covers all three behaviours (remote change lands,
-local user survives, no write-back loop) using a fake store. Worst-case
+local user survives, no write-back loop) using a fake store. ~~Worst-case
 failure mode of the save-diffing under concurrent updates is a redundant
-write, never a lost one.
+write, never a lost one.~~ **Wrong** — a redundant write of a stale copy *is* a
+lost update. That is exactly what happened on 2026-11-27, see §4.20.
 
 **Still open under 4.1:**
 1. **Sync has only been tested against a fake store, never two real
@@ -1349,6 +1350,51 @@ spremenili. ⚑ = odločitev, ki je ni podal lastnik.
 7. If adding new rug/order statuses or transitions, update
    `Repository._recompute()` and the corresponding tests in
    `test/production_flow_test.dart`.
+
+### 4.20 — Izguba podatkov: zastarel telefon povozi delo drugih — POPRAVLJENO v kodi (2026-11-27)
+
+**Kaj se je zgodilo.** Lastnik je 4 ure sesal in vpisoval dolžine; vse se je naenkrat
+vrnilo za en korak nazaj. Prej se je že 2–4-krat zgodilo, da se je cel Arhiv
+„odarhiviral". V Firebase konzoli ni zgodovine (Firestore je ne hrani).
+
+**Vzrok (potrjen s simulacijo, ne z dejanskimi podatki).** `FirestoreStore.save()` je
+primerjal novo stanje z lastnim spominom `_lastSaved`. Ta se je postavljal na dveh
+mestih (ob vsakem prejetem posnetku in ob koncu vsakega zapisa) in se je razšel s
+stanjem, ki ga je telefon dejansko imel: vsak posnetek ustvari NOVE instance vseh
+dokumentov zbirke, `identical()` jih potem ni več prepoznal. Naslednja sprememba
+*enega* kosa je zato **zapisala celotno zbirko** (v testu: 17 od 17 kosov) — z
+vrednostmi, ki jih je telefon imel v glavi. Če je bil ta pogled zastarel (telefon
+brez signala, poslušalec mrtev po odjavi/prijavi, zakasnel posnetek), je ta
+množični zapis ob vrnitvi povezave povozil vse, kar so medtem naredili drugi.
+Firestore je „zadnji zapis zmaga", brez zgodovine. To pojasni tudi odarhiviranje:
+`archivedAt` je na dokumentu naročila.
+
+**Popravki:**
+1. `DataStore.save(next, previous:)` — Repository poda stanje pred spremembo,
+   shramba piše samo razliko. `_lastSaved` je odstranjen.
+2. Več kot 400 zapisov gre v več paketov (Firestore sprejme 500 na paket).
+3. `Repository._watchRemote()` — poslušalca, ki ga Firestore zaklene ob napaki
+   (npr. po odjavi pravila zavrnejo branje), ponovno postavi `bindAuthUser` in
+   časovnik (15 s). Prej je telefon po odjavi/prijavi vse do zagona delal gluh.
+4. `FirestoreStore.load()`: prazen predpomnilnik brez povezave ni „prazna baza".
+   Prej bi na novo nameščen telefon brez signala zapisal demo podatke in
+   ponastavil števce naročil; zdaj strežnik to potrdi, sicer zaslon z napako.
+
+Testi: `test/firestore_store_test.dart` (ponarejen Firestore z lokalnim pogledom,
+zakasnjeno potrditvijo in načinom brez povezave), dopolnjen `test/sync_test.dart`.
+
+**Še odprto — namenoma ni popravljeno:**
+- Posodobiti je treba **vse** telefone. Stara različica aplikacije ima napako še
+  naprej in lahko povozi delo telefonov z novo.
+- Ostaja „zadnji zapis zmaga" na ravni enega dokumenta: telefon z zastarelim
+  pogledom, ki spremeni kos X, prepiše X v celoti. Zmanjšano z ene zbirke na en
+  dokument. Polna rešitev bi bila pisanje samo spremenjenih polj ali verzije.
+- Neuspel zapis se ne pokaže uporabniku (`_commit` ne čaka na `save`).
+- Ni kazalnika „brez povezave / čakajo zapisi" v UI.
+- Zapis podpisa (Storage) pred `commit` lahko prehiti kasnejši zapis istega
+  naročila; redko, ni obravnavano.
+- Priporočeno v Firebase konzoli: vklopiti Point-in-time recovery (Firestore →
+  Disaster recovery, 7 dni zgodovine) in dnevne varnostne kopije.
 
 ## 6. Original spec (verbatim, Slovenian) — ground truth for requirements
 

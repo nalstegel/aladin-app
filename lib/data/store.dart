@@ -16,7 +16,16 @@ import 'app_state.dart';
 /// Vmesnik do shrambe. Zamenjava shrambe pomeni novo izvedbo tega vmesnika.
 abstract class DataStore {
   Future<AppState?> load();
-  Future<void> save(AppState state);
+
+  /// Shrani spremembo [previous] → [state].
+  ///
+  /// [previous] je stanje, iz katerega je [state] nastalo (to, kar je
+  /// Repository imel tik pred spremembo). Shramba sme zapisati SAMO tisto, kar
+  /// se med njima razlikuje — nikoli "vsega, kar se ji zdi spremenjeno" glede
+  /// na lasten spomin. Telefon ima lahko zastarel pogled na bazo (brez
+  /// signala, mrtev poslušalec), zato bi vsak zapis dokumenta, ki ga ta
+  /// sprememba ni zadela, povozil delo drugih telefonov.
+  Future<void> save(AppState state, {required AppState previous});
   Future<void> clear();
 
   /// Tok sprememb, ki so jih naredile DRUGE naprave.
@@ -37,7 +46,8 @@ class InMemoryStore implements DataStore {
   Future<AppState?> load() async => _state;
 
   @override
-  Future<void> save(AppState state) async => _state = state;
+  Future<void> save(AppState state, {AppState? previous}) async =>
+      _state = state;
 
   @override
   Future<void> clear() async => _state = null;
@@ -72,7 +82,7 @@ class LocalStore implements DataStore {
   }
 
   @override
-  Future<void> save(AppState state) async {
+  Future<void> save(AppState state, {AppState? previous}) async {
     final f = await _resolve();
     await f.writeAsString(jsonEncode(state.toJson()));
   }
@@ -100,10 +110,8 @@ class FirestoreStore implements DataStore {
   final FirebaseFirestore _db;
   final FirebaseStorage _storage;
 
-  /// Zadnje shranjeno stanje — primerjava z njim pove, kateri zapisi so se
-  /// dejansko spremenili, da ne pišemo cele baze ob vsaki spremembi enega
-  /// kosa.
-  AppState _lastSaved = const AppState();
+  /// Največ zapisov v enem paketu (Firestore jih sprejme 500).
+  static const _maxBatchWrites = 400;
 
   CollectionReference<Map<String, dynamic>> get _customers =>
       _db.collection('customers');
@@ -134,7 +142,16 @@ class FirestoreStore implements DataStore {
 
     // Prazen projekt (prvi zagon) — naj Repository zapiše seed podatke.
     if (snaps[0].docs.isEmpty && snaps[1].docs.isEmpty && snaps[5].docs.isEmpty) {
-      return null;
+      // Prazen predpomnilnik ne dokazuje, da je baza prazna: telefon, ki je
+      // nameščen na novo in nima signala, bi sicer v pravo bazo zapisal
+      // demo podatke (in ponastavil števce naročil). Strežnik mora to
+      // potrditi; brez povezave se prebere napaka, aplikacija pa pokaže
+      // zaslon z napako namesto da piše.
+      final confirm = await _users.get(const GetOptions(source: Source.server));
+      if (confirm.docs.isEmpty) return null;
+      throw StateError(
+        'Predpomnilnik je prazen, baza pa ne. Poskusite znova z internetom.',
+      );
     }
 
     final state = AppState(
@@ -154,7 +171,6 @@ class FirestoreStore implements DataStore {
       nextOrderSeqDolenjska:
           (counters.data()?['nextOrderSeqDolenjska'] as num?)?.toInt() ?? 1,
     );
-    _lastSaved = state;
     return state;
   }
 
@@ -206,10 +222,6 @@ class FirestoreStore implements DataStore {
         nextOrderSeqCelje: nextOrderSeqCelje!,
         nextOrderSeqDolenjska: nextOrderSeqDolenjska!,
       );
-      // Osnova za primerjavo pri naslednjem shranjevanju: objekti v tem
-      // stanju so iste instance, ki jih bo Repository nosil naprej, zato
-      // identical() v save() pravilno prepozna nespremenjene zapise.
-      _lastSaved = state;
       controller.add(state);
     }
 
@@ -271,14 +283,19 @@ class FirestoreStore implements DataStore {
   }
 
   @override
-  Future<void> save(AppState state) async {
-    final batch = _db.batch();
-    var writes = 0;
+  Future<void> save(AppState state, {required AppState previous}) async {
+    final writes = <void Function(WriteBatch)>[];
 
-    // Piše samo zapise, ki so se od zadnjega shranjevanja dejansko
-    // spremenili (Repository ob vsaki spremembi zamenja samo prizadete
-    // objekte, nedotaknjeni obdržijo isto referenco — identical() torej
-    // zanesljivo loči spremenjeno od nespremenjenega).
+    // Piše samo zapise, ki se med [previous] in [state] dejansko razlikujejo.
+    // Repository ob vsaki spremembi zamenja samo prizadete objekte,
+    // nedotaknjeni obdržijo isto referenco — identical() torej zanesljivo
+    // loči spremenjeno od nespremenjenega.
+    //
+    // Baza za primerjavo je NAMENOMA [previous], ki ga poda Repository, in ne
+    // spomin te shrambe o zadnjem zapisu/posnetku: ta se je ob prejetem
+    // posnetku razšel z dejanskim stanjem telefona, zato je naslednja
+    // sprememba zapisala VSE dokumente iz zbirke — tudi zastarele kopije, s
+    // katerimi je telefon povozil delo drugih.
     void diff<T>(
       CollectionReference<Map<String, dynamic>> col,
       List<T> oldList,
@@ -292,28 +309,27 @@ class FirestoreStore implements DataStore {
         final id = idOf(entity);
         newIds.add(id);
         if (identical(oldById[id], entity)) continue;
-        batch.set(col.doc(id), toJson(entity));
-        writes++;
+        final data = toJson(entity);
+        writes.add((b) => b.set(col.doc(id), data));
       }
       for (final id in oldById.keys) {
         if (newIds.contains(id)) continue;
-        batch.delete(col.doc(id));
-        writes++;
+        writes.add((b) => b.delete(col.doc(id)));
       }
     }
 
-    diff(_customers, _lastSaved.customers, state.customers, (c) => c.id,
+    diff(_customers, previous.customers, state.customers, (c) => c.id,
         (c) => c.toJson());
-    diff(_rugTypes, _lastSaved.rugTypes, state.rugTypes, (t) => t.id,
+    diff(_rugTypes, previous.rugTypes, state.rugTypes, (t) => t.id,
         (t) => t.toJson());
-    diff(_extraTemplates, _lastSaved.extraTemplates, state.extraTemplates,
+    diff(_extraTemplates, previous.extraTemplates, state.extraTemplates,
         (t) => t.id, (t) => t.toJson());
-    diff(_users, _lastSaved.users, state.users, (u) => u.id, (u) => u.toJson());
-    diff(_items, _lastSaved.items, state.items, (i) => i.id, (i) => i.toJson());
+    diff(_users, previous.users, state.users, (u) => u.id, (u) => u.toJson());
+    diff(_items, previous.items, state.items, (i) => i.id, (i) => i.toJson());
 
     // Naročila posebej: podpis pri vračilu naložimo v Storage, preden
     // zapišemo dokument, da Firestore dokument ostane majhen.
-    final oldOrdersById = {for (final o in _lastSaved.orders) o.id: o};
+    final oldOrdersById = {for (final o in previous.orders) o.id: o};
     for (final order in state.orders) {
       if (identical(oldOrdersById[order.id], order)) continue;
       var payload = order.toJson();
@@ -332,8 +348,8 @@ class FirestoreStore implements DataStore {
             )
             .toJson();
       }
-      batch.set(_orders.doc(order.id), payload);
-      writes++;
+      final id = order.id;
+      writes.add((b) => b.set(_orders.doc(id), payload));
     }
     // Ta zanka za razliko od diff() zgoraj ne zna brisati — brez tega bi
     // izbrisano naročilo ostalo v bazi, ob naslednjem posnetku se vrnilo na
@@ -341,29 +357,39 @@ class FirestoreStore implements DataStore {
     final currentOrderIds = {for (final o in state.orders) o.id};
     for (final id in oldOrdersById.keys) {
       if (currentOrderIds.contains(id)) continue;
-      batch.delete(_orders.doc(id));
-      writes++;
+      writes.add((b) => b.delete(_orders.doc(id)));
     }
 
-    if (state.nextOrderSeqLjubljana != _lastSaved.nextOrderSeqLjubljana ||
-        state.nextOrderSeqMaribor != _lastSaved.nextOrderSeqMaribor ||
-        state.nextOrderSeqCelje != _lastSaved.nextOrderSeqCelje ||
-        state.nextOrderSeqDolenjska != _lastSaved.nextOrderSeqDolenjska) {
-      batch.set(
-        _counters,
-        {
-          'nextOrderSeqLjubljana': state.nextOrderSeqLjubljana,
-          'nextOrderSeqMaribor': state.nextOrderSeqMaribor,
-          'nextOrderSeqCelje': state.nextOrderSeqCelje,
-          'nextOrderSeqDolenjska': state.nextOrderSeqDolenjska,
-        },
-        SetOptions(merge: true),
-      );
-      writes++;
+    if (state.nextOrderSeqLjubljana != previous.nextOrderSeqLjubljana ||
+        state.nextOrderSeqMaribor != previous.nextOrderSeqMaribor ||
+        state.nextOrderSeqCelje != previous.nextOrderSeqCelje ||
+        state.nextOrderSeqDolenjska != previous.nextOrderSeqDolenjska) {
+      writes.add((b) => b.set(
+            _counters,
+            {
+              'nextOrderSeqLjubljana': state.nextOrderSeqLjubljana,
+              'nextOrderSeqMaribor': state.nextOrderSeqMaribor,
+              'nextOrderSeqCelje': state.nextOrderSeqCelje,
+              'nextOrderSeqDolenjska': state.nextOrderSeqDolenjska,
+            },
+            SetOptions(merge: true),
+          ));
     }
 
-    if (writes > 0) await batch.commit();
-    _lastSaved = state;
+    if (writes.isEmpty) return;
+
+    // Vsi paketi gredo v čakalno vrsto Firestora takoj in po vrsti, šele nato
+    // čakamo na potrditev — brez signala se potrditev ne zgodi, zapisi pa
+    // so v vrsti na napravi in gredo na strežnik ob vrnitvi povezave.
+    final commits = <Future<void>>[];
+    for (var i = 0; i < writes.length; i += _maxBatchWrites) {
+      final batch = _db.batch();
+      for (final write in writes.skip(i).take(_maxBatchWrites)) {
+        write(batch);
+      }
+      commits.add(batch.commit());
+    }
+    await Future.wait(commits);
   }
 
   Future<String> _uploadSignature(String orderId, String base64Png) async {
@@ -393,6 +419,5 @@ class FirestoreStore implements DataStore {
       }
     }
     await _counters.delete();
-    _lastSaved = const AppState();
   }
 }

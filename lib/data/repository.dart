@@ -21,11 +21,18 @@ const _uuid = Uuid();
 
 /// Vsa poslovna logika sistema. UI kliče samo metode tega razreda.
 class Repository extends StateNotifier<AppState> {
-  Repository(this._store) : super(const AppState());
+  Repository(
+    this._store, {
+    this.watchRetryDelay = const Duration(seconds: 15),
+  }) : super(const AppState());
 
   final DataStore _store;
+
+  /// Čez koliko časa poskusimo znova poslušati bazo, če je poslušalec umrl.
+  final Duration watchRetryDelay;
   bool _loaded = false;
   StreamSubscription<AppState>? _remoteSub;
+  Timer? _watchRetry;
 
   bool get isLoaded => _loaded;
 
@@ -33,32 +40,55 @@ class Repository extends StateNotifier<AppState> {
     final saved = await _store.load();
     state = saved ?? buildSeedState();
     _loaded = true;
-    if (saved == null) await _store.save(state);
+    if (saved == null) await _store.save(state, previous: const AppState());
 
-    // Spremembe z drugih telefonov sprejmemo takoj, brez ponovnega zagona.
-    // Namenoma NE kličemo _commit — sicer bi vsak prejet posnetek sprožil
-    // nov zapis nazaj v bazo in bi se telefoni vrteli v krogu.
+    _watchRemote();
+  }
+
+  /// Spremembe z drugih telefonov sprejmemo takoj, brez ponovnega zagona.
+  ///
+  /// Namenoma NE kličemo _commit — sicer bi vsak prejet posnetek sprožil
+  /// nov zapis nazaj v bazo in bi se telefoni vrteli v krogu.
+  void _watchRemote() {
+    _watchRetry?.cancel();
+    _remoteSub?.cancel();
     _remoteSub = _store.watch().listen(
       (remote) {
         if (!mounted) return;
         // Kdo dela na TEM telefonu, ostane lokalna izbira te naprave.
         state = remote.copyWith(currentUserId: state.currentUserId);
       },
-      // Po odjavi pravila zavrnejo branje in poslušalci javijo napako.
-      // To je pričakovano — aplikacija je takrat že na prijavnem zaslonu.
-      onError: (Object _) {},
+      // Firestore ob napaki (po odjavi pravila zavrnejo branje, potekel
+      // žeton) poslušalca ZAKLENE za vedno. Če bi napako samo pogoltnili,
+      // bi telefon ostal gluh: ves dan bi delal na zastarelih podatkih. Zato
+      // poslušalca zavržemo in ga ob naslednji prijavi (bindAuthUser) ali po
+      // kratkem premoru znova postavimo.
+      onError: (Object _) {
+        _remoteSub?.cancel();
+        _remoteSub = null;
+        _watchRetry?.cancel();
+        _watchRetry = Timer(watchRetryDelay, () {
+          if (mounted && _remoteSub == null && state.currentUserId != null) {
+            _watchRemote();
+          }
+        });
+      },
     );
   }
 
   @override
   void dispose() {
+    _watchRetry?.cancel();
     _remoteSub?.cancel();
     super.dispose();
   }
 
+  /// Vsak zapis v bazo nosi par (prej → zdaj): shramba sme zapisati samo to,
+  /// kar je ta sprememba spremenila. Glej [DataStore.save].
   void _commit(AppState next) {
+    final previous = state;
     state = next;
-    _store.save(next);
+    _store.save(next, previous: previous);
   }
 
   AppUser get _actor =>
@@ -86,6 +116,11 @@ class Repository extends StateNotifier<AppState> {
     required String email,
     String? displayName,
   }) {
+    // Po odjavi in ponovni prijavi je poslušalec baze lahko mrtev (glej
+    // [_watchRemote]) — brez tega bi telefon do ponovnega zagona videl samo
+    // zastarele podatke.
+    if (_loaded && _remoteSub == null) _watchRemote();
+
     final existing = state.user(uid);
 
     if (existing != null) {

@@ -105,8 +105,8 @@ and `InMemoryStore` (tests) remain as reference/test implementations. `Repositor
 and all UI code are backend-agnostic by design — never make them depend on which
 `DataStore` is active.
 
-Two non-obvious things in the live-sync path (`FirestoreStore.watch()` /
-`Repository.init()`), don't touch without understanding why:
+Non-obvious things in the live-sync path (`FirestoreStore.watch()` /
+`Repository.init()` / `FirestoreStore.save()`), don't touch without understanding why:
 - The incoming remote snapshot is assigned to `state` directly, never through
   `_commit` — otherwise every received snapshot would get written straight back to
   Firestore and phones would bounce writes off each other forever.
@@ -114,6 +114,16 @@ Two non-obvious things in the live-sync path (`FirestoreStore.watch()` /
   — `currentUserId` (which employee is signed in on *this* phone) is deliberately
   device-local (`SharedPreferences`/Firebase Auth session), never synced, so an
   incoming snapshot doesn't log other phones' employees out.
+- `DataStore.save(next, previous:)` — `_commit` passes the state the change was
+  derived from, and the store writes **only entities that differ between the two**
+  (identity diff, so every mutation must keep untouched entities as the same
+  instance). The store must never keep its own "last saved" memory: it drifts from
+  the phone's real state after every snapshot, and the next save then rewrote the
+  whole collection with that phone's possibly stale copies — wiping other phones'
+  work (the 2026-11-27 data-loss incident, plan.md §4.20). Covered by
+  `test/firestore_store_test.dart`.
+- A dead snapshot listener is restarted (`Repository._watchRemote`, on
+  `bindAuthUser` and on a timer) — Firestore never revives a listener that errored.
 
 Auth: one Firebase account per employee, email + password, no self-registration.
 New accounts are always created as `worker` — nobody can self-assign `admin` (see
