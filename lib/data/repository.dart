@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -389,8 +390,19 @@ class Repository extends StateNotifier<AppState> {
     double deliveryFee = 0,
     String notes = '',
     List<String> conditions = const [],
+    int? reservedSeq,
   }) {
-    final seq = state.nextOrderSeq(location);
+    // [reservedSeq] dodeli strežnik (glej [reserveOrderSeq]). Brez njega
+    // (testi, shrambe brez strežnika) vzamemo naslednjo številko iz svojega
+    // števca, vendar nikoli take, ki je naročilo že ima.
+    var seq = reservedSeq ?? state.nextOrderSeq(location);
+    if (reservedSeq == null) {
+      while (state.order(buildOrderId(location, seq)) != null) {
+        seq++;
+      }
+    } else if (state.order(buildOrderId(location, seq)) != null) {
+      throw StateError('Naročilo ${buildOrderId(location, seq)} že obstaja');
+    }
     final id = buildOrderId(location, seq);
     final now = DateTime.now();
 
@@ -419,6 +431,7 @@ class Repository extends StateNotifier<AppState> {
       notes: notes.trim(),
       createdAt: now,
       createdByName: _actor.name,
+      lastItemIndex: itemCount,
     );
 
     final items = <RugItem>[
@@ -445,14 +458,42 @@ class Repository extends StateNotifier<AppState> {
     _commit(state.copyWith(
       orders: [...state.orders, order],
       items: [...state.items, ...items],
-      nextOrderSeqLjubljana:
-          location == OrderLocation.ljubljana ? seq + 1 : null,
-      nextOrderSeqMaribor: location == OrderLocation.maribor ? seq + 1 : null,
-      nextOrderSeqCelje: location == OrderLocation.celje ? seq + 1 : null,
-      nextOrderSeqDolenjska:
-          location == OrderLocation.dolenjska ? seq + 1 : null,
+      // Števec v pomnilniku nikoli ne pade; v bazo ga piše samo strežnik.
+      nextOrderSeqLjubljana: location == OrderLocation.ljubljana
+          ? math.max(seq + 1, state.nextOrderSeqLjubljana)
+          : null,
+      nextOrderSeqMaribor: location == OrderLocation.maribor
+          ? math.max(seq + 1, state.nextOrderSeqMaribor)
+          : null,
+      nextOrderSeqCelje: location == OrderLocation.celje
+          ? math.max(seq + 1, state.nextOrderSeqCelje)
+          : null,
+      nextOrderSeqDolenjska: location == OrderLocation.dolenjska
+          ? math.max(seq + 1, state.nextOrderSeqDolenjska)
+          : null,
     ));
     return order;
+  }
+
+  /// Strežnik dodeli številko za novo naročilo; podajte jo v [createOrder]
+  /// kot `reservedSeq`. Brez povezave vrže napako: številke ne sme izdati
+  /// telefon sam, sicer jo lahko hkrati dobi tudi drug telefon.
+  Future<int> reserveOrderSeq(OrderLocation location) =>
+      _store.reserveOrderSeq(location, localNext: state.nextOrderSeq(location));
+
+  /// Strežnik dodeli številko za nov kos obstoječega naročila; podajte jo v
+  /// [addItemToOrder] kot `index`.
+  Future<int> reserveItemIndex(String orderId) =>
+      _store.reserveItemIndex(orderId, localNext: _nextItemIndex(orderId));
+
+  /// Prva številka kosa, ki je v tem naročilu ni imel še noben kos — tudi
+  /// odstranjen ne (`lastItemIndex`).
+  int _nextItemIndex(String orderId) {
+    var highest = state.order(orderId)?.lastItemIndex ?? 0;
+    for (final i in state.itemsOf(orderId)) {
+      if (i.index > highest) highest = i.index;
+    }
+    return highest + 1;
   }
 
   /// [base] je naročilo, kot ga je zaslon prejel ob odprtju: uveljavijo se
@@ -519,11 +560,20 @@ class Repository extends StateNotifier<AppState> {
   }
 
   /// Dodaj kos obstoječemu naročilu (stranka je prinesla še eno preprogo).
-  RugItem addItemToOrder(String orderId) {
+  ///
+  /// [index] je številka, ki jo je dodelil strežnik ([reserveItemIndex]); brez
+  /// nje se vzame prva, ki je v naročilu še ni imel noben kos. Številka NI
+  /// enaka številu kosov: po odstranitvi kosa "-2" iz treh bi `število + 1`
+  /// dalo že obstoječi "-3" in ga povozilo.
+  RugItem addItemToOrder(String orderId, {int? index}) {
     final order = state.order(orderId);
     if (order == null) throw StateError('Naročilo $orderId ne obstaja');
     final existing = state.itemsOf(orderId);
     final total = existing.length + 1;
+    final number = index ?? _nextItemIndex(orderId);
+    if (existing.any((i) => i.id == '$orderId-$number')) {
+      throw StateError('Kos $orderId-$number že obstaja');
+    }
     final now = DateTime.now();
 
     final renumbered =
@@ -533,9 +583,9 @@ class Repository extends StateNotifier<AppState> {
         ? RugStatus.awaitingPickup
         : RugStatus.awaitingWash;
     final fresh = RugItem(
-      id: '$orderId-$total',
+      id: '$orderId-$number',
       orderId: orderId,
-      index: total,
+      index: number,
       ofTotal: total,
       status: startStatus,
       history: [
@@ -556,7 +606,10 @@ class Repository extends StateNotifier<AppState> {
     ];
     final orders = [...state.orders];
     final oi = orders.indexWhere((o) => o.id == orderId);
-    orders[oi] = order.copyWith(itemCount: total);
+    orders[oi] = order.copyWith(
+      itemCount: total,
+      lastItemIndex: math.max(number, order.lastItemIndex ?? 0),
+    );
 
     _commit(_recompute(
       state.copyWith(items: items, orders: orders),

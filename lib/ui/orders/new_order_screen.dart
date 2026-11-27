@@ -11,6 +11,7 @@ import '../widgets/common.dart';
 import '../widgets/pickup_window_picker.dart';
 import '../widgets/delivery_fee_stepper.dart';
 import 'labels_screen.dart';
+import 'number_reservation.dart';
 import 'pickup_sheet.dart';
 import 'return_term_sheet.dart';
 
@@ -180,7 +181,7 @@ class _NewOrderScreenState extends ConsumerState<NewOrderScreen> {
         child: SafeArea(
           top: false,
           child: FilledButton.icon(
-            onPressed: _customer == null ? null : _submit,
+            onPressed: _customer == null || _submitting ? null : _submit,
             icon: const Icon(Icons.check),
             label: Text(
               _customer == null
@@ -634,8 +635,21 @@ class _NewOrderScreenState extends ConsumerState<NewOrderScreen> {
       : DateTime(_pickupDate.year, _pickupDate.month, _pickupDate.day,
           _pickupEnd!.hour, _pickupEnd!.minute);
 
+  /// Med čakanjem na strežnik (številka naročila) drugi dotik ne sme ustvariti
+  /// še enega naročila.
+  bool _submitting = false;
+
   Future<void> _submit() async {
+    if (_submitting) return;
     final repo = ref.read(repositoryProvider.notifier);
+
+    // Številko dodeli strežnik, da je ne more dobiti še en telefon.
+    setState(() => _submitting = true);
+    final seq = await reserveOrderSeqOrExplain(context, repo, _location);
+    if (!mounted) return;
+    setState(() => _submitting = false);
+    if (seq == null) return;
+
     final order = repo.createOrder(
       customer: _customer!,
       location: _location,
@@ -652,6 +666,7 @@ class _NewOrderScreenState extends ConsumerState<NewOrderScreen> {
       dueAt: _dueAt,
       deliveryFee: _channel == OrderChannel.dropoff ? 0 : _deliveryFee,
       notes: _notes.text,
+      reservedSeq: seq,
     );
     // Pripeljano: najprej hiter korak prevzema, nato etikete (V8 §2).
     if (order.channel == OrderChannel.dropoff) {

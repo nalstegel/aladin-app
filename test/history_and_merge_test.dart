@@ -1,7 +1,9 @@
 import 'package:aladin/data/json_diff.dart';
 import 'package:aladin/data/repository.dart';
+import 'package:aladin/data/seed.dart';
 import 'package:aladin/data/store.dart';
 import 'package:aladin/models/enums.dart';
+import 'package:aladin/models/order.dart';
 import 'package:aladin/models/rug_item.dart';
 import 'package:aladin/models/status_event.dart';
 import 'package:aladin/ui/rugs/rug_detail_screen.dart';
@@ -165,6 +167,110 @@ void main() {
       expect(line, contains('€'));
       expect(historyDataSummary(null), isNull);
       expect(historyDataSummary({'status': 'drying'}), isNull);
+    });
+  });
+
+  group('številke naročil in kosov', () {
+    WorkOrder create({int items = 3, int? seq}) => repo.createOrder(
+          customer: repo.state.customers.first,
+          location: OrderLocation.ljubljana,
+          channel: OrderChannel.dropoff,
+          handover: HandoverMode.customerCollects,
+          itemCount: items,
+          reservedSeq: seq,
+        );
+
+    List<String> itemIds(String orderId) =>
+        [for (final i in repo.state.itemsOf(orderId)) i.id];
+
+    test('nov kos po odstranitvi srednjega ne povozi obstoječega', () {
+      final order = create();
+      repo.removeItemFromOrder('${order.id}-2');
+      expect(itemIds(order.id), ['${order.id}-1', '${order.id}-3']);
+
+      // Prej je `število + 1` dalo "-3" in povozilo že obstoječi kos.
+      final added = repo.addItemToOrder(order.id);
+
+      expect(added.id, '${order.id}-4');
+      final ids = [for (final i in repo.state.items) i.id];
+      expect(ids.toSet().length, ids.length, reason: 'podvojen ID kosa');
+    });
+
+    test('številka odstranjenega kosa se ne dodeli znova', () {
+      final order = create();
+      repo.removeItemFromOrder('${order.id}-3');
+
+      // Etiketa "-3" je lahko še na preprogi.
+      final added = repo.addItemToOrder(order.id);
+
+      expect(added.id, '${order.id}-4');
+      expect(repo.state.order(order.id)!.lastItemIndex, 4);
+    });
+
+    test('kos s strežniško številko dobi to številko', () {
+      final order = create();
+
+      final added = repo.addItemToOrder(order.id, index: 9);
+
+      expect(added.id, '${order.id}-9');
+      expect(added.index, 9);
+      expect(repo.state.order(order.id)!.lastItemIndex, 9);
+    });
+
+    test('ID, ki že obstaja, kosa ne povozi', () {
+      final order = create();
+      expect(
+        () => repo.addItemToOrder(order.id, index: 2),
+        throwsStateError,
+      );
+    });
+
+    test('naročilo brez strežniške številke nikoli ne povozi obstoječega',
+        () async {
+      // Števec te naprave zaostaja za naročili, ki že obstajajo.
+      final store = InMemoryStore();
+      await store.save(buildSeedState().copyWith(nextOrderSeqLjubljana: 1));
+      final stale = Repository(store);
+      await stale.init();
+      stale.setCurrentUser('u-marko');
+      final existing = {for (final o in stale.state.orders) o.id};
+      expect(existing, contains('LJ-005'));
+
+      final created = <String>{};
+      for (var n = 0; n < 8; n++) {
+        final order = stale.createOrder(
+          customer: stale.state.customers.first,
+          location: OrderLocation.ljubljana,
+          channel: OrderChannel.dropoff,
+          handover: HandoverMode.customerCollects,
+          itemCount: 1,
+        );
+        expect(existing.contains(order.id), isFalse,
+            reason: '${order.id} je povozil obstoječe naročilo');
+        expect(created.add(order.id), isTrue);
+      }
+      stale.dispose();
+    });
+
+    test('naročilo s strežniško številko je tisto naročilo, števec ne pade',
+        () {
+      final order = create(items: 2, seq: 40);
+
+      expect(order.id, 'LJ-040');
+      expect(repo.state.nextOrderSeqLjubljana, 41);
+
+      // Strežnik je dodelil nižjo številko (npr. po izpadu): števec v
+      // pomnilniku se ne vrne nazaj.
+      final low = create(items: 1, seq: 30);
+      expect(low.id, 'LJ-030');
+      expect(repo.state.nextOrderSeqLjubljana, 41);
+    });
+
+    test('rezervirana številka, ki že obstaja, naročila ne povozi', () {
+      expect(
+        () => create(seq: 1), // LJ-001 je iz začetnih podatkov
+        throwsStateError,
+      );
     });
   });
 }

@@ -42,6 +42,17 @@ class _FakeSyncStore implements DataStore {
     return _controller.stream;
   }
 
+  @override
+  Future<int> reserveOrderSeq(
+    OrderLocation location, {
+    required int localNext,
+  }) async =>
+      localNext;
+
+  @override
+  Future<int> reserveItemIndex(String orderId, {required int localNext}) async =>
+      localNext;
+
   final _connection = StreamController<bool>.broadcast();
 
   @override

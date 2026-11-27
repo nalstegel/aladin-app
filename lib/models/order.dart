@@ -89,6 +89,12 @@ class WorkOrder {
   /// statistic, but all its data is kept and it can be restored.
   final DateTime? archivedAt;
 
+  /// Najvišja številka kosa, ki je bila kdaj dodeljena ("-3" v `LJ-005-3`).
+  /// Ne pade, ko se kos odstrani: etiketa odstranjenega kosa je lahko še na
+  /// preprogi, zato se njena številka ne sme dodeliti novemu kosu. Starejša
+  /// naročila polja nimajo; takrat štejejo obstoječi kosi.
+  final int? lastItemIndex;
+
   const WorkOrder({
     required this.id,
     required this.location,
@@ -117,6 +123,7 @@ class WorkOrder {
     this.calledAt,
     this.vanOrder,
     this.archivedAt,
+    this.lastItemIndex,
   });
 
   String get number => id;
@@ -191,6 +198,7 @@ class WorkOrder {
     DateTime? calledAt,
     int? vanOrder,
     DateTime? archivedAt,
+    int? lastItemIndex,
     bool clearInVanAt = false,
     bool clearCalledAt = false,
     bool clearArchivedAt = false,
@@ -235,6 +243,7 @@ class WorkOrder {
       vanOrder:
           clearInVanAt || clearVanOrder ? null : (vanOrder ?? this.vanOrder),
       archivedAt: clearArchivedAt ? null : (archivedAt ?? this.archivedAt),
+      lastItemIndex: lastItemIndex ?? this.lastItemIndex,
     );
   }
 
@@ -266,6 +275,7 @@ class WorkOrder {
         'calledAt': calledAt?.toIso8601String(),
         'vanOrder': vanOrder,
         'archivedAt': archivedAt?.toIso8601String(),
+        'lastItemIndex': lastItemIndex,
       };
 
   factory WorkOrder.fromJson(Map<String, dynamic> j) {
@@ -306,6 +316,7 @@ class WorkOrder {
       calledAt: d('calledAt'),
       vanOrder: j['vanOrder'] as int?,
       archivedAt: d('archivedAt'),
+      lastItemIndex: j['lastItemIndex'] as int?,
     );
   }
 }

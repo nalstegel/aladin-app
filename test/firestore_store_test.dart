@@ -4,6 +4,7 @@
 import 'dart:async';
 import 'dart:convert';
 
+import 'package:aladin/core/order_id.dart';
 import 'package:aladin/data/app_state.dart';
 import 'package:aladin/data/repository.dart';
 import 'package:aladin/data/seed.dart';
@@ -254,6 +255,74 @@ class _FakeDb extends Fake implements FirebaseFirestore {
 
   @override
   WriteBatch batch() => _FakeBatch(this);
+
+  /// Transakcije tečejo ena za drugo (kot da bi Firestore ob sporu ponovil).
+  Future<void> _txChain = Future.value();
+
+  @override
+  Future<T> runTransaction<T>(
+    TransactionHandler<T> transactionHandler, {
+    Duration timeout = const Duration(seconds: 30),
+    int maxAttempts = 5,
+  }) {
+    final run = _txChain.then((_) async {
+      if (!online) {
+        throw FirebaseException(plugin: 'cloud_firestore', code: 'unavailable');
+      }
+      final tx = _FakeTx(this);
+      final result = await transactionHandler(tx);
+      _apply(server, tx.ops);
+      _apply(local, tx.ops);
+      _notify(tx.ops.map((o) => o.collection));
+      return result;
+    });
+    _txChain = run.then((_) {}, onError: (Object _) {});
+    return run;
+  }
+}
+
+class _FakeTx extends Fake implements Transaction {
+  _FakeTx(this.db);
+  final _FakeDb db;
+  final ops = <_Op>[];
+
+  /// Transakcija bere strežnik, ne predpomnilnika.
+  @override
+  Future<DocumentSnapshot<T>> get<T extends Object?>(
+    DocumentReference<T> documentReference,
+  ) async {
+    final d = documentReference as _FakeDoc;
+    final row = db._rows(db.server, d.col)[d.docId];
+    return _DSnap(row == null ? null : _copy(row)) as DocumentSnapshot<T>;
+  }
+
+  @override
+  Transaction set<T>(
+    DocumentReference<T> documentReference,
+    T data, [
+    SetOptions? options,
+  ]) {
+    final d = documentReference as _FakeDoc;
+    ops.add(
+      _Op.set(
+        d.col,
+        d.docId,
+        _plain(data as Map<String, dynamic>),
+        merge: options?.merge ?? false,
+      ),
+    );
+    return this;
+  }
+
+  @override
+  Transaction update(
+    DocumentReference documentReference,
+    Map<Object, Object?> data,
+  ) {
+    final d = documentReference as _FakeDoc;
+    ops.add(_Op.update(d.col, d.docId, data.cast<String, dynamic>()));
+    return this;
+  }
 }
 
 class _QDoc extends Fake
@@ -282,6 +351,8 @@ class _DSnap extends Fake implements DocumentSnapshot<Map<String, dynamic>> {
   final SnapshotMetadata _meta;
   @override
   Map<String, dynamic>? data() => _data;
+  @override
+  bool get exists => _data != null;
   @override
   SnapshotMetadata get metadata => _meta;
 }
@@ -842,6 +913,96 @@ void _repositoryTests() {
     final entry = historyDocs().firstWhere((e) => e['id'] == order.id);
     final proofInLog = (entry['snapshot'] as Map)['returnProof'] as Map;
     expect(proofInLog['signatureBase64'], '(izpuščeno)');
+  });
+
+  OrderLocation lj() => OrderLocation.ljubljana;
+
+  test('dva telefona hkrati dobita različni številki naročila', () async {
+    final other = FirestoreStore(firestore: db, storage: _FakeStorage());
+
+    final seqs = await Future.wait([
+      repo.reserveOrderSeq(lj()),
+      other.reserveOrderSeq(lj(), localNext: 7),
+      repo.reserveOrderSeq(lj()),
+    ]);
+
+    expect(seqs.toSet(), hasLength(3), reason: 'številka se je podvojila: $seqs');
+    final highest = seqs.reduce((a, b) => a > b ? a : b);
+    final counters = db.server['meta']!['counters']!;
+    expect(counters['nextOrderSeqLjubljana'], highest + 1);
+  });
+
+  test('zaostal števec ne more dodeliti številke obstoječega naročila', () async {
+    // Števec je zaradi stare napake zaostal za naročili, ki že obstajajo.
+    db.server['meta']!['counters']!['nextOrderSeqLjubljana'] = 1;
+
+    final seq = await repo.reserveOrderSeq(lj());
+
+    expect(db.server['orders']!.containsKey(buildOrderId(lj(), seq)), isFalse,
+        reason: 'številka $seq je že zasedena');
+    expect(seq, greaterThanOrEqualTo(7));
+  });
+
+  test('telefon z zastarelim števcem ne povozi naročila drugega telefona',
+      () async {
+    // Drug telefon je že izdal LJ-007; ta telefon tega še ne ve.
+    final theirs = repo.state.orders.first.toJson()
+      ..['id'] = 'LJ-007'
+      ..['customerName'] = 'DRUGI TELEFON';
+    db.remoteWrite('orders', 'LJ-007', theirs, deliver: false);
+    db.server['meta']!['counters']!['nextOrderSeqLjubljana'] = 8;
+    expect(repo.state.nextOrderSeqLjubljana, 7, reason: 'pogled je zastarel');
+
+    final seq = await repo.reserveOrderSeq(lj());
+    final order = repo.createOrder(
+      customer: repo.state.customers.first,
+      location: lj(),
+      channel: OrderChannel.dropoff,
+      handover: HandoverMode.customerCollects,
+      itemCount: 2,
+      reservedSeq: seq,
+    );
+    await _settle();
+
+    expect(order.id, 'LJ-008');
+    expect(db.server['orders']!['LJ-007']!['customerName'], 'DRUGI TELEFON',
+        reason: 'naročilo drugega telefona je bilo povoženo');
+    expect(db.server['orders']!['LJ-008'], isNotNull);
+    expect(db.server['items']!['LJ-008-2'], isNotNull);
+  });
+
+  test('brez povezave številke naročila ni mogoče dodeliti', () async {
+    db.online = false;
+
+    await expectLater(
+      repo.reserveOrderSeq(lj()),
+      throwsA(isA<FirebaseException>()),
+    );
+  });
+
+  test('zapis spremembe števca naročil ne vrne nazaj', () async {
+    db.server['meta']!['counters']!['nextOrderSeqLjubljana'] = 50;
+
+    touch(pieces().first, 'karkoli');
+    await _settle();
+
+    expect(db.server['meta']!['counters']!['nextOrderSeqLjubljana'], 50,
+        reason: 'števca piše samo strežnik ob rezervaciji');
+  });
+
+  test('dva telefona hkrati dodata kos: različni številki', () async {
+    final other = FirestoreStore(firestore: db, storage: _FakeStorage());
+    final order = repo.state.orders.firstWhere(
+      (o) => repo.state.itemsOf(o.id).length >= 2,
+    );
+
+    final both = await Future.wait([
+      repo.reserveItemIndex(order.id),
+      other.reserveItemIndex(order.id, localNext: 1),
+    ]);
+
+    expect(both.toSet(), hasLength(2), reason: 'številka kosa se je podvojila');
+    expect(db.server['orders']![order.id]!['lastItemIndex'], both.reduce((a, b) => a > b ? a : b));
   });
 }
 

@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
 import 'package:uuid/uuid.dart';
@@ -9,9 +10,11 @@ import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_storage/firebase_storage.dart';
 import 'package:path_provider/path_provider.dart';
 
+import '../core/order_id.dart';
 import '../models/app_user.dart';
 import '../models/catalog.dart';
 import '../models/customer.dart';
+import '../models/enums.dart';
 import '../models/order.dart';
 import '../models/rug_item.dart';
 import 'app_state.dart';
@@ -32,6 +35,19 @@ abstract class DataStore {
   /// signala, mrtev poslušalec), zato bi vsak zapis dokumenta, ki ga ta
   /// sprememba ni zadela, povozil delo drugih telefonov.
   Future<void> save(AppState state, {required AppState previous});
+
+  /// Rezervira številko za novo naročilo na območju [location] in jo vrne.
+  ///
+  /// Številko mora dodeliti STREŽNIK: če bi jo vzel vsak telefon iz svojega
+  /// števca, bi dva telefona (ali telefon brez signala) lahko izdala isto
+  /// številko, drugi zapis pa bi prvo naročilo in njegove kose povozil.
+  /// Brez povezave zato ne uspe (vrže napako). [localNext] je najnižja
+  /// številka, ki jo telefon sam še šteje za prosto; shrambe brez strežnika
+  /// jo vrnejo kar same.
+  Future<int> reserveOrderSeq(OrderLocation location, {required int localNext});
+
+  /// Enako za številko novega kosa v obstoječem naročilu (`LJ-005-4`).
+  Future<int> reserveItemIndex(String orderId, {required int localNext});
 
   Future<void> clear();
 
@@ -61,6 +77,17 @@ class InMemoryStore implements DataStore {
   @override
   Future<void> save(AppState state, {AppState? previous}) async =>
       _state = state;
+
+  @override
+  Future<int> reserveOrderSeq(
+    OrderLocation location, {
+    required int localNext,
+  }) async =>
+      localNext;
+
+  @override
+  Future<int> reserveItemIndex(String orderId, {required int localNext}) async =>
+      localNext;
 
   @override
   Future<void> clear() async => _state = null;
@@ -102,6 +129,17 @@ class LocalStore implements DataStore {
     final f = await _resolve();
     await f.writeAsString(jsonEncode(state.toJson()));
   }
+
+  @override
+  Future<int> reserveOrderSeq(
+    OrderLocation location, {
+    required int localNext,
+  }) async =>
+      localNext;
+
+  @override
+  Future<int> reserveItemIndex(String orderId, {required int localNext}) async =>
+      localNext;
 
   @override
   Future<void> clear() async {
@@ -524,10 +562,15 @@ class FirestoreStore implements DataStore {
       queueDelete(_orders, entry.key, entry.value.toJson());
     }
 
-    if (state.nextOrderSeqLjubljana != previous.nextOrderSeqLjubljana ||
-        state.nextOrderSeqMaribor != previous.nextOrderSeqMaribor ||
-        state.nextOrderSeqCelje != previous.nextOrderSeqCelje ||
-        state.nextOrderSeqDolenjska != previous.nextOrderSeqDolenjska) {
+    // Števce naročil piše SAMO [reserveOrderSeq] (v transakciji). Če bi jih
+    // pisal tudi vsak zapis, bi telefon z zastarelim pogledom števec vrnil
+    // nazaj in naslednje naročilo bi dobilo že uporabljeno številko. Izjema je
+    // prvi zagon, ko baza še nima števcev.
+    if (!record &&
+        (state.nextOrderSeqLjubljana != previous.nextOrderSeqLjubljana ||
+            state.nextOrderSeqMaribor != previous.nextOrderSeqMaribor ||
+            state.nextOrderSeqCelje != previous.nextOrderSeqCelje ||
+            state.nextOrderSeqDolenjska != previous.nextOrderSeqDolenjska)) {
       writes.add(_Write(
         'meta/counters',
         (b) => b.set(
@@ -654,6 +697,63 @@ class FirestoreStore implements DataStore {
     }
     if (value is List) return [for (final e in value) _slim(e)];
     return value;
+  }
+
+  /// Koliko časa čakamo na strežnik, preden rečemo, da ni povezave.
+  static const _reserveTimeout = Duration(seconds: 12);
+
+  static String _counterField(OrderLocation location) => switch (location) {
+        OrderLocation.ljubljana => 'nextOrderSeqLjubljana',
+        OrderLocation.maribor => 'nextOrderSeqMaribor',
+        OrderLocation.celje => 'nextOrderSeqCelje',
+        OrderLocation.dolenjska => 'nextOrderSeqDolenjska',
+      };
+
+  @override
+  Future<int> reserveOrderSeq(
+    OrderLocation location, {
+    required int localNext,
+  }) {
+    final field = _counterField(location);
+    return _db.runTransaction<int>((tx) async {
+      final counters = await tx.get(_counters);
+      var seq = math.max(
+        math.max((counters.data()?[field] as num?)?.toInt() ?? 1, localNext),
+        1,
+      );
+      // Števec je lahko zaradi starih napak zaostal (ali pa je bila baza
+      // ponastavljena): naročila, ki že obstaja, ne smemo povoziti.
+      for (var i = 0; i < 2000; i++) {
+        final taken = await tx.get(_orders.doc(buildOrderId(location, seq)));
+        if (!taken.exists) break;
+        seq++;
+      }
+      tx.set(_counters, {field: seq + 1}, SetOptions(merge: true));
+      return seq;
+    }, timeout: _reserveTimeout).timeout(_reserveTimeout * 2);
+  }
+
+  @override
+  Future<int> reserveItemIndex(String orderId, {required int localNext}) {
+    return _db.runTransaction<int>((tx) async {
+      final orderRef = _orders.doc(orderId);
+      final order = await tx.get(orderRef);
+      if (!order.exists) return localNext;
+      var index = math.max(
+        math.max(((order.data()?['lastItemIndex'] as num?)?.toInt() ?? 0) + 1,
+            localNext),
+        1,
+      );
+      // Starejša naročila nimajo `lastItemIndex`: kos s to številko že
+      // obstaja, če je bil dodan, preden je polje nastalo.
+      for (var i = 0; i < 500; i++) {
+        final taken = await tx.get(_items.doc('$orderId-$index'));
+        if (!taken.exists) break;
+        index++;
+      }
+      tx.update(orderRef, {'lastItemIndex': index});
+      return index;
+    }, timeout: _reserveTimeout).timeout(_reserveTimeout * 2);
   }
 
   Future<String> _uploadSignature(String orderId, String base64Png) async {

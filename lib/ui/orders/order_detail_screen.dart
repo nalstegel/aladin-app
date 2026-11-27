@@ -22,6 +22,7 @@ import 'call_customer.dart';
 import 'edit_customer_sheet.dart';
 import 'edit_order_screen.dart';
 import 'labels_screen.dart';
+import 'number_reservation.dart';
 import 'pickup_sheet.dart';
 import 'return_flow_screen.dart';
 import 'return_term_sheet.dart';
@@ -188,8 +189,12 @@ class OrderDetailScreen extends ConsumerWidget {
             subtitle: 'Vsak kos ima svojo QR etiketo in svojo pot.',
             trailing: order.isActive
                 ? TextButton.icon(
-                    onPressed: () {
-                      final item = repo.addItemToOrder(orderId);
+                    onPressed: () async {
+                      // Številko kosa dodeli strežnik (glej reserveItemIndex).
+                      final index =
+                          await reserveItemIndexOrExplain(context, repo, orderId);
+                      if (index == null || !context.mounted) return;
+                      final item = repo.addItemToOrder(orderId, index: index);
                       ScaffoldMessenger.of(context).showSnackBar(
                         SnackBar(content: Text('Dodan kos ${item.id}')),
                       );

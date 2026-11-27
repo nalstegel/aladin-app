@@ -8,6 +8,7 @@ import '../../data/providers.dart';
 import '../../models/customer.dart';
 import '../../models/enums.dart';
 import '../orders/new_order_screen.dart';
+import '../orders/number_reservation.dart';
 import '../orders/pickup_sheet.dart';
 import '../widgets/common.dart';
 import '../widgets/delivery_fee_stepper.dart';
@@ -259,7 +260,7 @@ class _QuickOrderCardState extends ConsumerState<QuickOrderCard> {
         SizedBox(
           width: double.infinity,
           child: FilledButton.icon(
-            onPressed: _canSubmit ? _submit : null,
+            onPressed: _canSubmit && !_submitting ? _submit : null,
             icon: const Icon(Icons.check),
             label: Text('Ustvari naročilo · ${Fmt.pieces(_itemCount)}'),
           ),
@@ -365,8 +366,22 @@ class _QuickOrderCardState extends ConsumerState<QuickOrderCard> {
     );
   }
 
-  void _submit() {
+  /// Med čakanjem na strežnik (številka naročila) drugi dotik ne sme ustvariti
+  /// še enega naročila.
+  bool _submitting = false;
+
+  Future<void> _submit() async {
+    if (_submitting) return;
     final repo = ref.read(repositoryProvider.notifier);
+
+    // Številko dodeli strežnik PRED vsem ostalim: če povezave ni, ne nastane
+    // niti nova stranka brez naročila.
+    setState(() => _submitting = true);
+    final seq = await reserveOrderSeqOrExplain(context, repo, _location);
+    if (!mounted) return;
+    setState(() => _submitting = false);
+    if (seq == null) return;
+
     final handover = _channel == OrderChannel.dropoff
         ? HandoverMode.customerCollects
         : HandoverMode.weDeliver;
@@ -401,6 +416,7 @@ class _QuickOrderCardState extends ConsumerState<QuickOrderCard> {
       pickupWindowEnd: pickupWindowEnd,
       dueAt: DateTime.now().add(const Duration(days: 7)),
       deliveryFee: _channel == OrderChannel.delivery ? _deliveryFee : 0,
+      reservedSeq: seq,
     );
 
     setState(() {

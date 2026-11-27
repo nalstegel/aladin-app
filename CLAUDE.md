@@ -132,6 +132,12 @@ Non-obvious things in the live-sync path (`FirestoreStore.watch()` /
   can roll back to a time). Every new `RugItem.history` event carries the full rug
   data (`StatusEvent.data`, stamped centrally in `Repository._commit`). The `history`
   list is written with `arrayUnion`, never replaced.
+- **Order numbers and new rug numbers come from the server**, never from a phone's own
+  counter: UI calls `reserveOrderSeqOrExplain` / `reserveItemIndexOrExplain`
+  (`ui/orders/number_reservation.dart`) and passes the result to
+  `createOrder(reservedSeq:)` / `addItemToOrder(index:)`. It is a Firestore transaction
+  that also checks the id is free, so it fails offline on purpose. The counters doc is
+  written only by that transaction (and the first-run seed) — never by `save()`.
 - **Edit screens must pass `base:`** to `updateOrder` / `updateCustomer` (the object
   they opened with) so only the user's own changes are merged onto the latest record —
   never save a stale copy of a whole order/customer.

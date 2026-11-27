@@ -1441,53 +1441,6 @@ zakasnjeno potrditvijo, načinom brez povezave, `update` in zavrnitvijo zapisa),
     proti najstarejši (`functions/history_restore.js`, `npm test`). Potrebuje
     `gcloud auth application-default login`. Zgodovina je samo od uvedbe popravka.
 
-Testi: `test/firestore_store_test.dart` (ponarejen Firestore z lokalnim pogledom,
-zakasnjeno potrditvijo, načinom brez povezave, `update` in zavrnitvijo zapisa),
-`test/sync_test.dart`, `test/sync_banner_test.dart`.
-
-7. **Zgodovina sprememb v Firebase — zbirka `history`** (`FirestoreStore.save`,
-   `_historyEntry`): za VSAK zapisan dokument (kos, naročilo, stranka, uporabnik,
-   cenik …) se doda nov, nikoli spremenjen zapis: `collection`, `id`, `orderId`,
-   `op` (create/update/delete), `userName`, `at` + `serverAt`, `fields` (kaj se je
-   spremenilo), `before` (stare vrednosti teh polj; pri brisanju ves dokument),
-   `snapshot` (ves dokument po spremembi — mere, vrsta, cene, doplačila, zgodovina,
-   vsa polja) in `computed` (m², osnovna cena, cena, kot jih vidi zaposleni). ID
-   zapisa se začne s časom, zato jih konzola našteje po vrsti. Podpis (base64) se
-   izpusti. Piše se v LOČENIH paketih za glavnimi zapisi: če pravila še niso
-   nameščena, to ne ustavi dela (samo `debugPrint`). **Pravila v `firestore.rules`
-   je treba namestiti**: `firebase deploy --only firestore:rules` (samo ustvarjanje,
-   ne spreminjanja/brisanja). Zgodovine ne pišejo stare različice aplikacije.
-8. **Vsak dogodek v zgodovini kosa nosi vse podatke kosa** (`StatusEvent.data`,
-   `Repository._stampHistory` v `_commit` — eno mesto za vse metode): mere, vrsta,
-   cena/m², doplačila, popust, potrjena cena, opombe, stanje + izračunano (m², cena).
-   Starejši dogodki polja nimajo (ostanejo veljavni). Prikaz: `historyDataSummary`
-   v zgodovini kosa. Dogodki, ki jih dodata dva telefona hkrati (`arrayUnion`), se
-   ob branju uredijo po času (`RugItem.fromJson`).
-9. **`history` kosa se zapisuje z `arrayUnion`/`arrayRemove`** (samo to polje, ne
-   doplačil — `arrayUnion` bi enak element pogoltnil): dogodek drugega telefona se
-   ne zbriše.
-10. **Zaslon za urejanje ne povozi nedavnih sprememb** (`Repository.updateOrder/
-    updateCustomer(…, base:)`, `mergeEdit` v `json_diff.dart`): zaslon drži kopijo ob
-    odprtju; ob shranjevanju se prenesejo samo polja, ki jih je uporabnik spremenil.
-    Prej je „Uredi naročilo", odprto med delom drugih, ob shranjevanju vrnilo status,
-    **arhiv**, Klicano in V kombi na stanje ob odprtju. Pokriva `edit_order_screen`,
-    `edit_customer_sheet`, `customer_form`.
-11. **Status naročila se izpelje ob prejemu** (`Repository.derivedStatus`,
-    `_withDerivedStatus`; samo v pomnilniku, ne zapisuje se): če dva telefona hkrati
-    opravita zadnja dva kosa istega naročila, vsak vidi samo svojega in v bazi ostane
-    „V delu" — naročilo bi za vedno manjkalo v Pripravljeno. Zdaj vsak telefon status
-    izračuna sam iz kosov. Shranjen status je zato le predpomnilnik; bere ga edino
-    `functions/` (`orderReady`) — tam bi tak primer ostal brez obvestila.
-12. **Zapis, ki ga baza zavrne, ne odnese ostalih** (`FirestoreStore._commitChunk`):
-    zavrnjen paket se ponovi po en zapis in izpadejo samo tisti, ki so res slabi
-    (`SaveFailure`, viden kot trak). **Podpis, ki ga ni mogoče naložiti** (brez
-    signala, 30 s) ostane v dokumentu naročila (`signatureBase64`), vračilo se zapiše
-    vseeno; prej bi bilo vračilo izgubljeno.
-13. **Vračanje iz zgodovine**: `functions/restore-history.js --at <čas>` (suho
-    zaganjanje, `--apply` za zapis) razveljavi spremembe po času T od najnovejše
-    proti najstarejši (`functions/history_restore.js`, `npm test`). Potrebuje
-    `gcloud auth application-default login`. Zgodovina je samo od uvedbe popravka.
-
 14. **Številke naročil in kosov dodeli strežnik** (`DataStore.reserveOrderSeq` /
     `reserveItemIndex`, transakcija v `FirestoreStore`; `Repository.reserveOrderSeq`,
     `createOrder(reservedSeq:)`, `addItemToOrder(index:)`, UI v
@@ -1512,11 +1465,6 @@ zapisa in zbirko `history`), `test/sync_test.dart`, `test/sync_banner_test.dart`
 `test/history_and_merge_test.dart`, `functions/test/history_restore.test.js`.
 
 **Še odprto — namenoma ni popravljeno (odločitev lastnika):**
-- **Številke naročil se lahko podvojijo.** `createOrder` vzame naslednjo številko iz
-  števca, ki ga ima TA telefon; dva telefona (ali telefon brez signala) lahko hkrati
-  izdata isto številko (npr. `LJ-010`), drugi zapis pa prvi dokument in kose povozi.
-  Rešitev je števec v transakciji (samo z internetom) — vpliva na sprejem brez
-  signala. Enako `addItemToOrder` (`-N`).
 - `Repository.resetToSeed` / Več → Nastavitve → „Ponastavi demo podatke" (admin,
   vpis PONASTAVI) pobriše CELO bazo; v živi aplikaciji je to naložena puška.
 - Pravila: vsak prijavljen zaposleni sme brisati/spreminjati vse dokumente.
