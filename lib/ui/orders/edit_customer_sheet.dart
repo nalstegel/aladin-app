@@ -106,6 +106,7 @@ class _EditCustomerSheetState extends ConsumerState<EditCustomerSheet> {
           customerPhone: _phone.text.trim(),
           customerAddress: _address.text.trim(),
         ),
+        base: _order,
       );
     } else {
       repo.updateCustomer(
@@ -117,6 +118,7 @@ class _EditCustomerSheetState extends ConsumerState<EditCustomerSheet> {
           postalCode: _postal.text.trim(),
           city: _city.text.trim(),
         ),
+        base: c,
       );
     }
     Navigator.pop(context);

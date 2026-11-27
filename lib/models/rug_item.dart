@@ -161,6 +161,25 @@ class RugItem {
     );
   }
 
+  /// Vsi podatki kosa za zgodovino: vsa polja iz zapisa (brez same zgodovine)
+  /// in izračunane vrednosti, ki jih delavec vidi (m², osnovna cena, cena).
+  Map<String, dynamic> get snapshot => {
+        ...(toJson()..remove('history')),
+        ...computedValues,
+      };
+
+  /// Vrednosti, ki jih delavec vidi, v zapisu pa jih ni (izpeljane so iz mer,
+  /// cenika in doplačil) — za zgodovino, ne za shranjevanje kosa.
+  Map<String, dynamic> get computedValues => {
+        'm2': m2,
+        'chargeableM2': chargeableM2,
+        'basePrice': basePrice,
+        'extrasTotal': extrasTotal,
+        'discountAmount': discountAmount,
+        'computedPrice': computedPrice,
+        'price': price,
+      };
+
   Map<String, dynamic> toJson() => {
         'id': id,
         'orderId': orderId,
@@ -202,8 +221,22 @@ class RugItem {
         confirmedPrice: (j['confirmedPrice'] as num?)?.toDouble(),
         notes: j['notes'] as String? ?? '',
         condition: j['condition'] as String? ?? '',
-        history: (j['history'] as List? ?? [])
-            .map((e) => StatusEvent.fromJson(e as Map<String, dynamic>))
-            .toList(),
+        history: _chronological(
+          (j['history'] as List? ?? [])
+              .map((e) => StatusEvent.fromJson(e as Map<String, dynamic>))
+              .toList(),
+        ),
       );
+
+  /// Dogodke dodajata lahko dva telefona hkrati (`arrayUnion`), zato v bazi
+  /// ne ležijo nujno po času. Ob branju jih uredimo; enaki časi ostanejo v
+  /// prvotnem vrstnem redu.
+  static List<StatusEvent> _chronological(List<StatusEvent> events) {
+    final ordered = events.asMap().entries.toList()
+      ..sort((a, b) {
+        final c = a.value.at.compareTo(b.value.at);
+        return c != 0 ? c : a.key.compareTo(b.key);
+      });
+    return [for (final e in ordered) e.value];
+  }
 }

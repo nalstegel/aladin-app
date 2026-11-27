@@ -247,7 +247,7 @@ class _CustomerFormScreenState extends ConsumerState<CustomerFormScreen> {
         defaultDiscountPercent: discount,
         notes: _notes.text.trim(),
       );
-      repo.updateCustomer(updated);
+      repo.updateCustomer(updated, base: widget.existing);
       Navigator.pop(context, updated);
       return;
     }

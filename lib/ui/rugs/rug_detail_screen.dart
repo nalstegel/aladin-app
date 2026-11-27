@@ -353,6 +353,16 @@ class RugDetailScreen extends ConsumerWidget {
                           color: AppColors.textMuted,
                         ),
                       ),
+                      // Podatki kosa ob tem dogodku (mere, vrsta, cena).
+                      if (historyDataSummary(events[i].data) case final summary?)
+                        Text(
+                          summary,
+                          key: ValueKey('history-data-$i'),
+                          style: const TextStyle(
+                            fontSize: 12,
+                            color: AppColors.textMuted,
+                          ),
+                        ),
                     ],
                   ),
                 ),
@@ -528,4 +538,21 @@ class RugDetailScreen extends ConsumerWidget {
         .read(repositoryProvider.notifier)
         .overrideStatus(item.id, status, reason.text.trim());
   }
+}
+
+/// Kratek povzetek podatkov kosa ob dogodku (mere, površina, vrsta, cena);
+/// vsi podatki so v zapisu (`StatusEvent.data`) in v zbirki `history`.
+String? historyDataSummary(Map<String, dynamic>? d) {
+  if (d == null) return null;
+  final parts = <String>[];
+  final w = (d['widthCm'] as num?)?.toDouble();
+  final l = (d['lengthCm'] as num?)?.toDouble();
+  if (w != null && l != null) parts.add('${Fmt.cm(w)} × ${Fmt.cm(l)}');
+  final m2 = (d['m2'] as num?)?.toDouble();
+  if (m2 != null && m2 > 0) parts.add(Fmt.m2(m2));
+  final type = d['rugTypeName'] as String?;
+  if (type != null && type.isNotEmpty) parts.add(type);
+  final price = (d['price'] as num?)?.toDouble();
+  if (price != null && price > 0) parts.add(Fmt.money(price));
+  return parts.isEmpty ? null : parts.join(' · ');
 }

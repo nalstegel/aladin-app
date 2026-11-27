@@ -60,5 +60,14 @@ service cloud.firestore {
     match /rugTypes/{id}  { allow read, write: if signedIn(); }
     match /extraTemplates/{id} { allow read, write: if signedIn(); }
     match /meta/{id}      { allow read, write: if signedIn(); }
+
+    // Zgodovina sprememb (kos/naročilo/stranka: kdo, kdaj, kaj je bilo prej,
+    // ves dokument po spremembi). SAMO DODAJANJE: nihče je ne more spremeniti
+    // ali izbrisati — niti napaka v aplikaciji, niti zastarela različica. Če se
+    // kdaj kaj povozi ali izbriše, so podatki tu (glej functions/restore-history.js).
+    match /history/{id} {
+      allow read: if signedIn();
+      allow create: if signedIn();
+    }
   }
 }

@@ -5,6 +5,8 @@ import 'package:aladin/data/repository.dart';
 import 'package:aladin/data/store.dart';
 import 'package:aladin/models/customer.dart';
 import 'package:aladin/models/enums.dart';
+import 'package:aladin/models/order.dart';
+import 'package:aladin/models/rug_item.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 /// Shramba, ki zna oddajati spremembe "z drugega telefona", da lahko
@@ -64,6 +66,23 @@ class _FakeSyncStore implements DataStore {
     await _controller.close();
     await _connection.close();
   }
+}
+
+extension on AppState {
+  /// Isto stanje z drugimi kosi/naročili (brez `currentUserId`).
+  AppState copyWithRemote({List<RugItem>? items, List<WorkOrder>? orders}) =>
+      AppState(
+        customers: customers,
+        orders: orders ?? this.orders,
+        items: items ?? this.items,
+        rugTypes: rugTypes,
+        extraTemplates: extraTemplates,
+        users: users,
+        nextOrderSeqLjubljana: nextOrderSeqLjubljana,
+        nextOrderSeqMaribor: nextOrderSeqMaribor,
+        nextOrderSeqCelje: nextOrderSeqCelje,
+        nextOrderSeqDolenjska: nextOrderSeqDolenjska,
+      );
 }
 
 /// Ustvari stanje, kakršno pride iz Firestora — torej brez `currentUserId`.
@@ -236,5 +255,39 @@ void main() {
     await Future<void>.delayed(const Duration(milliseconds: 60));
     expect(fast.syncStatus.state.offline, isFalse);
     fast.dispose();
+  });
+
+  test('status naročila se izpelje iz kosov, tudi če je shranjen zastarel',
+      () async {
+    // Dva telefona sta hkrati opravila zadnja dva kosa istega naročila: vsak
+    // je videl samo svojega, zato v bazi piše "v delu", čeprav je vse
+    // pripravljeno.
+    final order = repo.state.orders.firstWhere(
+      (o) => repo.state.itemsOf(o.id).length >= 2,
+    );
+    final allReady = [
+      for (final i in repo.state.items)
+        if (i.orderId == order.id) i.copyWith(status: RugStatus.ready) else i,
+    ];
+    final stale = order.copyWith(status: OrderStatus.inProduction);
+    final before = store.saveCount;
+
+    store.pushRemote(
+      _asRemote(repo.state).copyWithRemote(
+        items: allReady,
+        orders: [
+          for (final o in repo.state.orders) o.id == order.id ? stale : o,
+        ],
+      ),
+    );
+    await Future<void>.delayed(Duration.zero);
+
+    expect(
+      repo.state.order(order.id)!.status.isHandoverReady,
+      isTrue,
+      reason: 'naročilo bi sicer za vedno obstalo v "V delu"',
+    );
+    expect(store.saveCount, before,
+        reason: 'izpeljan status se ne zapisuje v bazo');
   });
 }

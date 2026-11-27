@@ -2,6 +2,9 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:flutter/foundation.dart';
+import 'package:uuid/uuid.dart';
+
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_storage/firebase_storage.dart';
 import 'package:path_provider/path_provider.dart';
@@ -12,6 +15,9 @@ import '../models/customer.dart';
 import '../models/order.dart';
 import '../models/rug_item.dart';
 import 'app_state.dart';
+import 'json_diff.dart';
+
+const _uuid = Uuid();
 
 /// Vmesnik do shrambe. Zamenjava shrambe pomeni novo izvedbo tega vmesnika.
 abstract class DataStore {
@@ -112,41 +118,60 @@ class LocalStore implements DataStore {
 
 /// Polja, ki se med [before] in [after] razlikujejo (najvišja raven).
 ///
-/// Vrednost polja je nova vrednost celotnega polja (seznami in gnezdeni
-/// zapisi se zamenjajo v celoti); polje, ki ga v [after] ni več, dobi
-/// `FieldValue.delete()`. Prazen rezultat pomeni, da se dokument ni spremenil.
+/// Navadno polje dobi novo vrednost v celoti. Polje s seznamom dogodkov
+/// ([appendOnlyFields], `history` kosa), ki mu je bilo samo DODANO na konec,
+/// se zapiše z `arrayUnion`: če je drug telefon medtem dodal svoj dogodek, ga
+/// zapis tega telefona ne zbriše, ampak doda svojega zraven. Seznam, ki mu je
+/// bil odvzet rep (razveljavitev), se zapiše z `arrayRemove`. Drugi seznami
+/// (doplačila) se vedno zamenjajo v celoti: `arrayUnion` bi enak element
+/// pogoltnil. Polje, ki ga v [after] ni več, dobi `FieldValue.delete()`. Prazen
+/// rezultat pomeni, da se dokument ni spremenil.
 Map<String, Object?> changedFields(
   Map<String, dynamic> before,
-  Map<String, dynamic> after,
-) {
+  Map<String, dynamic> after, {
+  Set<String> appendOnlyFields = const {'history'},
+}) {
+  final d = diffJson(before, after);
   final patch = <String, Object?>{};
-  for (final e in after.entries) {
-    if (!before.containsKey(e.key) || !_jsonEquals(before[e.key], e.value)) {
-      patch[e.key] = e.value;
+  for (final e in d.changed.entries) {
+    final old = before[e.key];
+    final now = e.value;
+    if (old is List && now is List && appendOnlyFields.contains(e.key)) {
+      if (now.length > old.length &&
+          jsonEquals(old, now.sublist(0, old.length))) {
+        patch[e.key] = FieldValue.arrayUnion(now.sublist(old.length));
+        continue;
+      }
+      if (now.length < old.length &&
+          jsonEquals(now, old.sublist(0, now.length))) {
+        patch[e.key] = FieldValue.arrayRemove(old.sublist(now.length));
+        continue;
+      }
     }
+    patch[e.key] = now;
   }
-  for (final key in before.keys) {
-    if (!after.containsKey(key)) patch[key] = FieldValue.delete();
+  for (final k in d.removed) {
+    patch[k] = FieldValue.delete();
   }
   return patch;
 }
 
-bool _jsonEquals(Object? a, Object? b) {
-  if (a is Map && b is Map) {
-    if (a.length != b.length) return false;
-    for (final k in a.keys) {
-      if (!b.containsKey(k) || !_jsonEquals(a[k], b[k])) return false;
-    }
-    return true;
-  }
-  if (a is List && b is List) {
-    if (a.length != b.length) return false;
-    for (var i = 0; i < a.length; i++) {
-      if (!_jsonEquals(a[i], b[i])) return false;
-    }
-    return true;
-  }
-  return a == b;
+/// En zapis v bazo, s ključem (`items/1847-2`) za sporočilo o napaki.
+class _Write {
+  _Write(this.key, this.apply);
+  final String key;
+  final void Function(WriteBatch) apply;
+}
+
+/// Nekateri zapisi sprememb baza ni sprejela (zapisi, ki so propadli).
+class SaveFailure implements Exception {
+  SaveFailure(this.keys);
+
+  /// Dokumenti, ki jih ni bilo mogoče zapisati, npr. `items/1847-2`.
+  final List<String> keys;
+
+  @override
+  String toString() => 'SaveFailure(${keys.join(', ')})';
 }
 
 /// Skupna shramba v Firebase — vsi zaposleni na vseh telefonih delijo isto
@@ -165,6 +190,9 @@ class FirestoreStore implements DataStore {
   /// Največ zapisov v enem paketu (Firestore jih sprejme 500).
   static const _maxBatchWrites = 400;
 
+  /// Koliko časa čakamo na nalaganje podpisa, preden ga shranimo v naročilo.
+  static const _signatureUploadTimeout = Duration(seconds: 30);
+
   CollectionReference<Map<String, dynamic>> get _customers =>
       _db.collection('customers');
   CollectionReference<Map<String, dynamic>> get _orders =>
@@ -177,6 +205,10 @@ class FirestoreStore implements DataStore {
       _db.collection('extraTemplates');
   CollectionReference<Map<String, dynamic>> get _users =>
       _db.collection('users');
+  /// Zgodovina sprememb: samo dodajanje (pravila prepovedo spreminjanje in
+  /// brisanje), da je ne more povoziti nobena napaka aplikacije.
+  CollectionReference<Map<String, dynamic>> get _history =>
+      _db.collection('history');
   DocumentReference<Map<String, dynamic>> get _counters =>
       _db.collection('meta').doc('counters');
 
@@ -344,7 +376,35 @@ class FirestoreStore implements DataStore {
 
   @override
   Future<void> save(AppState state, {required AppState previous}) async {
-    final writes = <void Function(WriteBatch)>[];
+    final writes = <_Write>[];
+    final log = <Map<String, dynamic>>[];
+    final at = DateTime.now();
+    final actor = state.currentUser;
+    // Prvi zagon zapiše demo podatke; to ni delo zaposlenega.
+    final record = !identical(previous, const AppState());
+
+    // Zgodovina sprememb: za VSAK zapisan dokument se v zbirko `history`
+    // doda nov, nikoli spremenjen zapis z vsemi podatki dokumenta, s
+    // starimi vrednostmi spremenjenih polj in z imenom zaposlenega. Če se
+    // kos ali naročilo kdaj povozi ali izbriše, so podatki tu.
+    void note(
+      String collection,
+      String id,
+      Map<String, dynamic>? before,
+      Map<String, dynamic>? after,
+      Map<String, dynamic>? computed,
+    ) {
+      if (!record) return;
+      log.add(_historyEntry(
+        at: at,
+        actor: actor,
+        collection: collection,
+        id: id,
+        before: before,
+        after: after,
+        computed: computed,
+      ));
+    }
 
     // Nov dokument se zapiše v celoti. Obstoječ se POSODOBI samo v poljih, ki
     // jih je ta sprememba spremenila: telefon z zastarelim pogledom, ki
@@ -356,15 +416,27 @@ class FirestoreStore implements DataStore {
       CollectionReference<Map<String, dynamic>> col,
       String id,
       Map<String, dynamic>? before,
-      Map<String, dynamic> after,
-    ) {
+      Map<String, dynamic> after, [
+      Map<String, dynamic>? computed,
+    ]) {
       if (before == null) {
-        writes.add((b) => b.set(col.doc(id), after));
+        writes.add(_Write('${col.id}/$id', (b) => b.set(col.doc(id), after)));
+        note(col.id, id, null, after, computed);
         return;
       }
       final patch = changedFields(before, after);
       if (patch.isEmpty) return;
-      writes.add((b) => b.update(col.doc(id), patch));
+      writes.add(_Write('${col.id}/$id', (b) => b.update(col.doc(id), patch)));
+      note(col.id, id, before, after, computed);
+    }
+
+    void queueDelete(
+      CollectionReference<Map<String, dynamic>> col,
+      String id,
+      Map<String, dynamic> before,
+    ) {
+      writes.add(_Write('${col.id}/$id', (b) => b.delete(col.doc(id))));
+      note(col.id, id, before, null, null);
     }
 
     // Piše samo zapise, ki se med [previous] in [state] dejansko razlikujejo.
@@ -382,8 +454,9 @@ class FirestoreStore implements DataStore {
       List<T> oldList,
       List<T> newList,
       String Function(T) idOf,
-      Map<String, dynamic> Function(T) toJson,
-    ) {
+      Map<String, dynamic> Function(T) toJson, [
+      Map<String, dynamic> Function(T)? computed,
+    ]) {
       final oldById = {for (final e in oldList) idOf(e): e};
       final newIds = <String>{};
       for (final entity in newList) {
@@ -391,11 +464,12 @@ class FirestoreStore implements DataStore {
         newIds.add(id);
         final old = oldById[id];
         if (identical(old, entity)) continue;
-        queue(col, id, old == null ? null : toJson(old), toJson(entity));
+        queue(col, id, old == null ? null : toJson(old), toJson(entity),
+            computed?.call(entity));
       }
-      for (final id in oldById.keys) {
-        if (newIds.contains(id)) continue;
-        writes.add((b) => b.delete(col.doc(id)));
+      for (final entry in oldById.entries) {
+        if (newIds.contains(entry.key)) continue;
+        queueDelete(col, entry.key, toJson(entry.value));
       }
     }
 
@@ -406,7 +480,8 @@ class FirestoreStore implements DataStore {
     diff(_extraTemplates, previous.extraTemplates, state.extraTemplates,
         (t) => t.id, (t) => t.toJson());
     diff(_users, previous.users, state.users, (u) => u.id, (u) => u.toJson());
-    diff(_items, previous.items, state.items, (i) => i.id, (i) => i.toJson());
+    diff(_items, previous.items, state.items, (i) => i.id, (i) => i.toJson(),
+        (i) => i.computedValues);
 
     // Naročila posebej: podpis pri vračilu naložimo v Storage, preden
     // zapišemo dokument, da Firestore dokument ostane majhen.
@@ -419,15 +494,23 @@ class FirestoreStore implements DataStore {
           (proof.signatureUrl == null || proof.signatureUrl!.isEmpty) &&
           proof.signatureBase64 != null &&
           proof.signatureBase64!.isNotEmpty) {
-        final url = await _uploadSignature(order.id, proof.signatureBase64!);
-        payload = order
-            .copyWith(
-              returnProof: proof.copyWith(
-                signatureUrl: url,
-                clearSignatureBase64: true,
-              ),
-            )
-            .toJson();
+        try {
+          // Brez signala nalaganje v Storage ne uspe ali se vleče minute.
+          // Vračila zaradi tega ne smemo izgubiti: podpis ostane v dokumentu
+          // (aplikacija ga zna prikazati), zapis naročila pa gre v bazo.
+          final url = await _uploadSignature(order.id, proof.signatureBase64!)
+              .timeout(_signatureUploadTimeout);
+          payload = order
+              .copyWith(
+                returnProof: proof.copyWith(
+                  signatureUrl: url,
+                  clearSignatureBase64: true,
+                ),
+              )
+              .toJson();
+        } catch (e) {
+          debugPrint('Podpisa ni bilo mogoče naložiti, ostane v naročilu: $e');
+        }
       }
       final old = oldOrdersById[order.id];
       queue(_orders, order.id, old?.toJson(), payload);
@@ -436,25 +519,28 @@ class FirestoreStore implements DataStore {
     // izbrisano naročilo ostalo v bazi, ob naslednjem posnetku se vrnilo na
     // vse telefone, njegovi (izbrisani) kosi pa bi manjkali.
     final currentOrderIds = {for (final o in state.orders) o.id};
-    for (final id in oldOrdersById.keys) {
-      if (currentOrderIds.contains(id)) continue;
-      writes.add((b) => b.delete(_orders.doc(id)));
+    for (final entry in oldOrdersById.entries) {
+      if (currentOrderIds.contains(entry.key)) continue;
+      queueDelete(_orders, entry.key, entry.value.toJson());
     }
 
     if (state.nextOrderSeqLjubljana != previous.nextOrderSeqLjubljana ||
         state.nextOrderSeqMaribor != previous.nextOrderSeqMaribor ||
         state.nextOrderSeqCelje != previous.nextOrderSeqCelje ||
         state.nextOrderSeqDolenjska != previous.nextOrderSeqDolenjska) {
-      writes.add((b) => b.set(
-            _counters,
-            {
-              'nextOrderSeqLjubljana': state.nextOrderSeqLjubljana,
-              'nextOrderSeqMaribor': state.nextOrderSeqMaribor,
-              'nextOrderSeqCelje': state.nextOrderSeqCelje,
-              'nextOrderSeqDolenjska': state.nextOrderSeqDolenjska,
-            },
-            SetOptions(merge: true),
-          ));
+      writes.add(_Write(
+        'meta/counters',
+        (b) => b.set(
+          _counters,
+          {
+            'nextOrderSeqLjubljana': state.nextOrderSeqLjubljana,
+            'nextOrderSeqMaribor': state.nextOrderSeqMaribor,
+            'nextOrderSeqCelje': state.nextOrderSeqCelje,
+            'nextOrderSeqDolenjska': state.nextOrderSeqDolenjska,
+          },
+          SetOptions(merge: true),
+        ),
+      ));
     }
 
     if (writes.isEmpty) return;
@@ -462,15 +548,112 @@ class FirestoreStore implements DataStore {
     // Vsi paketi gredo v čakalno vrsto Firestora takoj in po vrsti, šele nato
     // čakamo na potrditev — brez signala se potrditev ne zgodi, zapisi pa
     // so v vrsti na napravi in gredo na strežnik ob vrnitvi povezave.
-    final commits = <Future<void>>[];
+    final commits = <Future<List<String>>>[];
     for (var i = 0; i < writes.length; i += _maxBatchWrites) {
-      final batch = _db.batch();
-      for (final write in writes.skip(i).take(_maxBatchWrites)) {
-        write(batch);
-      }
-      commits.add(batch.commit());
+      commits.add(_commitChunk(writes.skip(i).take(_maxBatchWrites).toList()));
     }
-    await Future.wait(commits);
+
+    // Zgodovina gre v svoje pakete za glavnimi zapisi. Če je ne moremo
+    // zapisati (pravila še niso nameščena), to ne sme ustaviti dela.
+    for (var i = 0; i < log.length; i += _maxBatchWrites) {
+      final batch = _db.batch();
+      for (final entry in log.skip(i).take(_maxBatchWrites)) {
+        batch.set(_history.doc(entry['docId'] as String),
+            Map<String, dynamic>.of(entry)..remove('docId'));
+      }
+      batch.commit().catchError((Object e) {
+        debugPrint('Zgodovine sprememb ni bilo mogoče zapisati: $e');
+      });
+    }
+
+    final failed = [for (final keys in await Future.wait(commits)) ...keys];
+    if (failed.isNotEmpty) throw SaveFailure(failed);
+  }
+
+  /// Zapiše paket. Če ga strežnik zavrne (npr. `update` dokumenta, ki ga je
+  /// drug telefon izbrisal), poskusi vsak zapis posebej: ena slaba sprememba
+  /// ne sme odnesti vseh ostalih. Vrne ključe zapisov, ki so res propadli.
+  Future<List<String>> _commitChunk(List<_Write> chunk) async {
+    final batch = _db.batch();
+    for (final w in chunk) {
+      w.apply(batch);
+    }
+    try {
+      await batch.commit();
+      return const [];
+    } catch (e) {
+      debugPrint('Paket zapisov zavrnjen ($e), poskušam posamično.');
+      if (chunk.length == 1) return [chunk.first.key];
+    }
+
+    final singles = <Future<List<String>>>[];
+    for (final w in chunk) {
+      final single = _db.batch();
+      w.apply(single);
+      singles.add(single.commit().then<List<String>>(
+        (_) => const [],
+        onError: (Object e) {
+          debugPrint('Zapis ${w.key} zavrnjen: $e');
+          return [w.key];
+        },
+      ));
+    }
+    return [for (final keys in await Future.wait(singles)) ...keys];
+  }
+
+  /// Zapis v zbirki `history`.
+  Map<String, dynamic> _historyEntry({
+    required DateTime at,
+    required AppUser? actor,
+    required String collection,
+    required String id,
+    required Map<String, dynamic>? before,
+    required Map<String, dynamic>? after,
+    required Map<String, dynamic>? computed,
+  }) {
+    final op = before == null ? 'create' : (after == null ? 'delete' : 'update');
+    final changed = op == 'update' ? diffJson(before!, after!) : null;
+    final keys = changed == null
+        ? const <String>[]
+        : [...changed.changed.keys, ...changed.removed];
+    final doc = after ?? before!;
+    return {
+      'docId':
+          '${at.toUtc().toIso8601String()}_${collection}_${id}_${_uuid.v4().substring(0, 6)}',
+      'at': at.toIso8601String(),
+      'serverAt': FieldValue.serverTimestamp(),
+      'collection': collection,
+      'id': id,
+      if (doc['orderId'] is String) 'orderId': doc['orderId']
+      else if (collection == 'orders') 'orderId': id,
+      'op': op,
+      'userId': actor?.id ?? '',
+      'userName': actor?.name ?? '',
+      if (op == 'update') 'fields': keys,
+      // Stare vrednosti spremenjenih polj (ob brisanju ves dokument).
+      if (op == 'update')
+        'before': {for (final k in keys) k: _slim(before![k])}
+      else if (op == 'delete')
+        'before': _slim(before),
+      // Ves dokument po spremembi: vsa polja, mere, cene, zgodovina …
+      if (after != null) 'snapshot': _slim(after),
+      // Izračunano, kot ga je videl zaposleni: m², osnovna cena, cena …
+      'computed': ?computed,
+    };
+  }
+
+  /// Podpis (base64) v zgodovini ni potreben in bi jo po nepotrebnem napihnil.
+  Object? _slim(Object? value) {
+    if (value is Map) {
+      return {
+        for (final e in value.entries)
+          e.key: e.key == 'signatureBase64' && e.value != null
+              ? '(izpuščeno)'
+              : _slim(e.value),
+      };
+    }
+    if (value is List) return [for (final e in value) _slim(e)];
+    return value;
   }
 
   Future<String> _uploadSignature(String orderId, String base64Png) async {

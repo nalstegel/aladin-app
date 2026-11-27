@@ -527,7 +527,9 @@ class _EditOrderScreenState extends ConsumerState<EditOrderScreen> {
       orderExtras: orderExtras,
       notes: _notes.text,
     );
-    repo.updateOrder(updated);
+    // _original je naročilo ob odprtju zaslona: shranijo se samo polja, ki jih
+    // je uporabnik tu spremenil, ne pa vse, kar se je medtem spremenilo drugje.
+    repo.updateOrder(updated, base: _original);
     Navigator.pop(context);
   }
 }

@@ -9,7 +9,9 @@ import 'package:aladin/data/repository.dart';
 import 'package:aladin/data/seed.dart';
 import 'package:aladin/data/store.dart';
 import 'package:aladin/models/customer.dart';
+import 'package:aladin/models/status_event.dart';
 import 'package:aladin/models/enums.dart';
+import 'package:aladin/models/return_proof.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
 // ignore: depend_on_referenced_packages
 import 'package:cloud_firestore_platform_interface/cloud_firestore_platform_interface.dart'
@@ -673,6 +675,174 @@ void _repositoryTests() {
     expect(r.syncStatus.state.offline, isFalse);
     r.dispose();
   });
+
+  Map<String, dynamic> serverItem(String id) => db.server['items']![id]!;
+
+  List<Map<String, dynamic>> historyDocs() => [
+    for (final d in (db.server['history'] ?? const {}).values) d,
+  ];
+
+  test('vsaka sprememba kosa se zapiše v zbirko history z vsemi podatki', () async {
+    final id = repo.state.items
+        .firstWhere((i) => i.status == RugStatus.drying)
+        .id;
+    final type = repo.state.rugTypes.first;
+
+    repo.setMeasurements(id, widthCm: 200, lengthCm: 300, rugType: type);
+    await _settle();
+
+    final entries = historyDocs().where((e) => e['id'] == id).toList();
+    expect(entries, hasLength(1));
+    final e = entries.single;
+    expect(e['collection'], 'items');
+    expect(e['op'], 'update');
+    expect(e['userName'], isNotEmpty);
+    expect(e['orderId'], serverItem(id)['orderId']);
+    expect(
+      List<String>.from(e['fields'] as List),
+      containsAll(['status', 'widthCm', 'lengthCm', 'rugTypeId', 'history']),
+    );
+
+    // Stare vrednosti spremenjenih polj.
+    final before = e['before'] as Map;
+    expect(before['status'], 'drying');
+    expect(before['widthCm'], isNull);
+
+    // Ves kos po spremembi: mere, vrsta, cene — vsa polja.
+    final snap = e['snapshot'] as Map;
+    expect(snap['widthCm'], 200);
+    expect(snap['lengthCm'], 300);
+    expect(snap['rugTypeName'], type.name);
+    expect(snap['pricePerM2'], type.pricePerM2);
+    expect(snap['status'], 'finishing');
+    // Izračunano, kot ga je videl zaposleni.
+    final computed = e['computed'] as Map;
+    expect(computed['m2'], 6);
+    expect(computed['price'], greaterThan(0));
+  });
+
+  test('dogodek v zgodovini kosa nosi vse podatke kosa', () async {
+    final id = repo.state.items
+        .firstWhere((i) => i.status == RugStatus.drying)
+        .id;
+    repo.setMeasurements(
+      id,
+      widthCm: 200,
+      lengthCm: 300,
+      rugType: repo.state.rugTypes.first,
+    );
+    await _settle();
+
+    final events = serverItem(id)['history'] as List;
+    final data = (events.last as Map)['data'] as Map;
+    expect(data['widthCm'], 200);
+    expect(data['lengthCm'], 300);
+    expect(data['price'], greaterThan(0));
+    expect(data.containsKey('history'), isFalse);
+    // Starejši dogodki ostanejo, kot so bili.
+    expect((events.first as Map).containsKey('data'), isFalse);
+  });
+
+  test('dogodka dveh telefonov v zgodovini kosa se ne povozita', () async {
+    final id = repo.state.items
+        .firstWhere((i) => i.status == RugStatus.awaitingWash)
+        .id;
+
+    // Drug telefon doda svoj dogodek, ta telefon ga ne dobi.
+    final other = repo.state.item(id)!;
+    final theirs = other.copyWith(
+      history: [
+        ...other.history,
+        StatusEvent(
+          status: RugStatus.awaitingWash,
+          at: DateTime.now().add(const Duration(seconds: 1)),
+          userId: 'u-ana',
+          userName: 'Ana',
+          note: 'DRUGI TELEFON',
+        ),
+      ],
+    );
+    db.remoteWrite('items', id, theirs.toJson(), deliver: false);
+
+    repo.advance(id); // awaitingWash → drying, nov dogodek tega telefona
+    await _settle();
+
+    final notes = [
+      for (final e in serverItem(id)['history'] as List) (e as Map)['note'],
+    ];
+    expect(notes, contains('DRUGI TELEFON'),
+        reason: 'dogodek drugega telefona ne sme izginiti');
+    expect(serverItem(id)['status'], 'drying');
+    expect((serverItem(id)['history'] as List).length, greaterThan(2));
+  });
+
+  test('zgodovine ni mogoče zapisati: delo vseeno gre v bazo', () async {
+    db.historyRejected = true; // pravila še niso nameščena
+    final id = pieces().first;
+
+    touch(id, 'pomembno');
+    await _settle();
+
+    expect(serverItem(id)['notes'], 'pomembno');
+    expect(repo.syncStatus.state.failed, 0,
+        reason: 'zgodovina ni delo; neuspeh ne sme alarmirati');
+  });
+
+  test('en slab zapis ne odnese ostalih v istem paketu', () async {
+    final ids = pieces();
+    final good = ids[0];
+    final gone = ids[1];
+    db.remoteDelete('items', gone, deliver: false);
+
+    final before = repo.state;
+    final next = before.copyWith(
+      items: [
+        for (final i in before.items)
+          if (i.id == good || i.id == gone) i.copyWith(notes: 'novo') else i,
+      ],
+    );
+
+    final store = FirestoreStore(firestore: db, storage: _FakeStorage());
+    await expectLater(
+      store.save(next, previous: before),
+      throwsA(
+        isA<SaveFailure>().having((e) => e.keys, 'keys', ['items/$gone']),
+      ),
+    );
+
+    expect(serverItem(good)['notes'], 'novo',
+        reason: 'veljaven zapis mora uspeti');
+    expect(db.server['items']!.containsKey(gone), isFalse);
+  });
+
+  test('vračilo brez signala ne izgubi podpisa: ostane v naročilu', () async {
+    final order = repo.state.orders.firstWhere(
+      (o) => repo.state.itemsOf(o.id).every((i) => i.status == RugStatus.ready),
+    );
+    final proof = ReturnProof(
+      returnedAt: DateTime.now(),
+      userId: 'u-marko',
+      userName: 'Marko',
+      scannedItemIds: [for (final i in repo.state.itemsOf(order.id)) i.id],
+      signatureBase64: 'UE5HREFUQQ==',
+      receivedByName: 'Stranka',
+    );
+
+    // _FakeStorage nima Storage-a: nalaganje podpisa ne uspe.
+    repo.completeReturn(order.id, proof);
+    await _settle();
+
+    final doc = db.server['orders']![order.id]!;
+    expect(doc['status'], 'completed');
+    expect((doc['returnProof'] as Map)['signatureBase64'], 'UE5HREFUQQ==',
+        reason: 'brez nalaganja mora podpis ostati v dokumentu');
+    expect(repo.syncStatus.state.failed, 0);
+
+    // V zgodovini podpis ni potreben.
+    final entry = historyDocs().firstWhere((e) => e['id'] == order.id);
+    final proofInLog = (entry['snapshot'] as Map)['returnProof'] as Map;
+    expect(proofInLog['signatureBase64'], '(izpuščeno)');
+  });
 }
 
 void _changedFieldsTests() {
@@ -714,7 +884,14 @@ void _changedFieldsTests() {
     );
     expect(patch.keys.toSet(), {'status', 'history'});
     expect(patch['status'], 'finishing');
-    expect((patch['history'] as List).length, 2);
+    // Dodan dogodek se zapiše z arrayUnion, da ne zbriše dogodka drugega
+    // telefona.
+    expect(
+      patch['history'],
+      FieldValue.arrayUnion([
+        {'s': 'b'},
+      ]),
+    );
   });
 
   test('polje, ki ga ni več, se izbriše; novo polje se doda', () {

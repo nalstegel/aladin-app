@@ -127,6 +127,16 @@ Non-obvious things in the live-sync path (`FirestoreStore.watch()` /
   docs: a doc deleted by another phone must fail the write, not come back half-empty.
 - Failed/pending saves and lost connection are surfaced by `SyncStatus` →
   `SyncBanner` (above the bottom bar). Don't swallow a `save()` error again.
+- Every changed doc is also appended to the Firestore `history` collection
+  (append-only, full snapshot + before values + user; `functions/restore-history.js`
+  can roll back to a time). Every new `RugItem.history` event carries the full rug
+  data (`StatusEvent.data`, stamped centrally in `Repository._commit`). The `history`
+  list is written with `arrayUnion`, never replaced.
+- **Edit screens must pass `base:`** to `updateOrder` / `updateCustomer` (the object
+  they opened with) so only the user's own changes are merged onto the latest record —
+  never save a stale copy of a whole order/customer.
+- Order status is derived on receive too (`_withDerivedStatus`, in memory only); the
+  stored `status` is a cache. Derivation lives only in `Repository.derivedStatus`.
 - A dead snapshot listener is restarted (`Repository._watchRemote`, on
   `bindAuthUser` and on a timer) — Firestore never revives a listener that errored.
 

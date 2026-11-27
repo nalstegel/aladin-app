@@ -14,6 +14,7 @@ import '../models/return_proof.dart';
 import '../models/rug_item.dart';
 import '../models/status_event.dart';
 import 'app_state.dart';
+import 'json_diff.dart';
 import 'order_phases.dart';
 import 'seed.dart';
 import 'store.dart';
@@ -53,7 +54,7 @@ class Repository extends StateNotifier<AppState> {
 
   Future<void> init() async {
     final saved = await _store.load();
-    state = saved ?? buildSeedState();
+    state = saved == null ? buildSeedState() : _withDerivedStatus(saved);
     _loaded = true;
     if (saved == null) await _store.save(state, previous: const AppState());
 
@@ -72,7 +73,9 @@ class Repository extends StateNotifier<AppState> {
       (remote) {
         if (!mounted) return;
         // Kdo dela na TEM telefonu, ostane lokalna izbira te naprave.
-        state = remote.copyWith(currentUserId: state.currentUserId);
+        state = _withDerivedStatus(
+          remote.copyWith(currentUserId: state.currentUserId),
+        );
       },
       // Firestore ob napaki (po odjavi pravila zavrnejo branje, potekel
       // žeton) poslušalca ZAKLENE za vedno. Če bi napako samo pogoltnili,
@@ -131,8 +134,73 @@ class Repository extends StateNotifier<AppState> {
   /// kar je ta sprememba spremenila. Glej [DataStore.save].
   void _commit(AppState next) {
     final previous = state;
+    next = _stampHistory(previous, next);
     state = next;
     _track(_store.save(next, previous: previous));
+  }
+
+  /// Vsak nov dogodek v zgodovini kosa dobi VSE podatke kosa ob tistem
+  /// trenutku (mere, cene, doplačila …). Na enem mestu, da ga nobena od
+  /// metod, ki spreminjajo kos, ne more pozabiti.
+  AppState _stampHistory(AppState previous, AppState next) {
+    if (identical(previous.items, next.items)) return next;
+    final before = {for (final i in previous.items) i.id: i};
+    List<RugItem>? stamped;
+    for (var n = 0; n < next.items.length; n++) {
+      final item = next.items[n];
+      final old = before[item.id];
+      if (identical(old, item)) continue;
+      if (item.history.length <= (old?.history.length ?? 0)) continue;
+      final last = item.history.last;
+      if (last.data != null) continue;
+      stamped ??= [...next.items];
+      stamped[n] = item.copyWith(
+        history: [
+          ...item.history.sublist(0, item.history.length - 1),
+          last.copyWith(data: item.snapshot),
+        ],
+      );
+    }
+    return stamped == null ? next : next.copyWith(items: stamped);
+  }
+
+  /// Status naročila je izpeljan iz kosov, zato ga vsak telefon ob prejemu
+  /// podatkov izračuna SAM, namesto da bi zaupal shranjenemu. Shranjen status
+  /// piše telefon s svojim pogledom na kose: če sta dva telefona hkrati
+  /// opravila zadnja dva kosa istega naročila, vsak vidi samo svojega, in
+  /// naročilo bi za vedno obstalo v "V delu", čeprav je vse pripravljeno.
+  ///
+  /// Samo v pomnilniku, nikoli se ne zapiše v bazo (glej [init]).
+  AppState _withDerivedStatus(AppState s) {
+    final byOrder = <String, List<RugItem>>{};
+    for (final i in s.items) {
+      (byOrder[i.orderId] ??= []).add(i);
+    }
+    List<WorkOrder>? fixed;
+    for (var n = 0; n < s.orders.length; n++) {
+      final o = s.orders[n];
+      final items = byOrder[o.id];
+      if (items == null) continue;
+      final derived = derivedStatus(o, items);
+      if (derived == null || derived == o.status) continue;
+      fixed ??= [...s.orders];
+      fixed[n] = o.copyWith(
+        status: derived,
+        readyAt: derived.isHandoverReady ? (o.readyAt ?? _lastReadyAt(items)) : null,
+      );
+    }
+    return fixed == null ? s : s.copyWith(orders: fixed);
+  }
+
+  DateTime? _lastReadyAt(List<RugItem> items) {
+    DateTime? latest;
+    for (final i in items) {
+      for (final e in i.history) {
+        if (e.status != RugStatus.ready) continue;
+        if (latest == null || e.at.isAfter(latest)) latest = e.at;
+      }
+    }
+    return latest;
   }
 
   /// Šteje zapise, ki čakajo na strežnik, in zapomni zavrnjene. Zavrnjen zapis
@@ -275,10 +343,20 @@ class Repository extends StateNotifier<AppState> {
     return c;
   }
 
-  void updateCustomer(Customer customer) {
+  /// [base] je zapis, kot ga je zaslon prejel ob odprtju: uveljavijo se samo
+  /// polja, ki jih je uporabnik spremenil, na najnovejšem zapisu (glej
+  /// [mergeEdit]). Brez [base] se zapis zamenja v celoti.
+  void updateCustomer(Customer customer, {Customer? base}) {
     final list = [...state.customers];
     final i = list.indexWhere((c) => c.id == customer.id);
     if (i < 0) return;
+    if (base != null) {
+      final current = list[i];
+      final merged = mergeEdit(current.toJson(), base.toJson(), customer.toJson());
+      customer = jsonEquals(merged, current.toJson())
+          ? current
+          : Customer.fromJson(merged);
+    }
     list[i] = customer;
 
     // Podvojene podatke na naročilih držimo usklajene.
@@ -377,10 +455,22 @@ class Repository extends StateNotifier<AppState> {
     return order;
   }
 
-  void updateOrder(WorkOrder order) {
+  /// [base] je naročilo, kot ga je zaslon prejel ob odprtju: uveljavijo se
+  /// samo polja, ki jih je uporabnik spremenil, na najnovejšem naročilu (glej
+  /// [mergeEdit]). Brez tega bi shranjevanje zaslona, ki je bil odprt med
+  /// delom drugih, povozilo status, arhiv, Klicano in V kombi nazaj na stanje
+  /// ob odprtju. Brez [base] se naročilo zamenja v celoti.
+  void updateOrder(WorkOrder order, {WorkOrder? base}) {
     final list = [...state.orders];
     final i = list.indexWhere((o) => o.id == order.id);
     if (i < 0) return;
+    if (base != null) {
+      final current = list[i];
+      final merged = mergeEdit(current.toJson(), base.toJson(), order.toJson());
+      order = jsonEquals(merged, current.toJson())
+          ? current
+          : WorkOrder.fromJson(merged);
+    }
     list[i] = order;
     _commit(state.copyWith(orders: list));
   }
@@ -1031,33 +1121,44 @@ class Repository extends StateNotifier<AppState> {
 
   // -------------------------------------------------------------- izpeljava
 
+  /// Status, ki ga naročilo mora imeti glede na svoje kose, ali null, če ga ne
+  /// izpeljujemo (preklicano naročilo, naročilo brez kosov).
+  ///
+  /// Edino mesto, kjer se status naročila izračuna: uporabljata ga
+  /// [_recompute] (ob spremembi) in [_withDerivedStatus] (ob prejemu).
+  static OrderStatus? derivedStatus(WorkOrder order, List<RugItem> items) {
+    if (order.status == OrderStatus.cancelled || items.isEmpty) return null;
+    if (items.every((i) => i.status == RugStatus.returned)) {
+      return OrderStatus.completed;
+    }
+    if (items.every((i) =>
+        i.status == RugStatus.ready || i.status == RugStatus.returned)) {
+      return order.handover == HandoverMode.customerCollects
+          ? OrderStatus.awaitingCollection
+          : OrderStatus.awaitingDelivery;
+    }
+    if (items.every((i) => i.status == RugStatus.awaitingPickup)) {
+      return OrderStatus.scheduledPickup;
+    }
+    return OrderStatus.inProduction;
+  }
+
   /// Status naročila je vedno posledica stanja kosov, nikoli ročno nastavljen.
   AppState _recompute(AppState s, String orderId) {
     final orders = [...s.orders];
     final oi = orders.indexWhere((o) => o.id == orderId);
     if (oi < 0) return s;
     final order = orders[oi];
-    if (order.status == OrderStatus.cancelled) return s;
 
     final items = s.itemsOf(orderId);
-    if (items.isEmpty) return s;
+    final next = derivedStatus(order, items);
+    if (next == null) return s;
 
-    OrderStatus next;
     DateTime? readyAt = order.readyAt;
-
-    if (items.every((i) => i.status == RugStatus.returned)) {
-      next = OrderStatus.completed;
-    } else if (items.every((i) =>
-        i.status == RugStatus.ready || i.status == RugStatus.returned)) {
-      next = order.handover == HandoverMode.customerCollects
-          ? OrderStatus.awaitingCollection
-          : OrderStatus.awaitingDelivery;
+    if (next == OrderStatus.awaitingCollection ||
+        next == OrderStatus.awaitingDelivery) {
       readyAt ??= DateTime.now();
-    } else if (items.every((i) => i.status == RugStatus.awaitingPickup)) {
-      next = OrderStatus.scheduledPickup;
-      readyAt = null;
-    } else {
-      next = OrderStatus.inProduction;
+    } else if (next != OrderStatus.completed) {
       readyAt = null;
     }
 
