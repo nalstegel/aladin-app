@@ -122,6 +122,11 @@ Non-obvious things in the live-sync path (`FirestoreStore.watch()` /
   whole collection with that phone's possibly stale copies — wiping other phones'
   work (the 2026-11-27 data-loss incident, plan.md §4.20). Covered by
   `test/firestore_store_test.dart`.
+- `FirestoreStore.save` writes a new document whole but an existing one only as an
+  `update` of the changed fields (`changedFields`) — never `set`/`merge` for existing
+  docs: a doc deleted by another phone must fail the write, not come back half-empty.
+- Failed/pending saves and lost connection are surfaced by `SyncStatus` →
+  `SyncBanner` (above the bottom bar). Don't swallow a `save()` error again.
 - A dead snapshot listener is restarted (`Repository._watchRemote`, on
   `bindAuthUser` and on a timer) — Firestore never revives a listener that errored.
 

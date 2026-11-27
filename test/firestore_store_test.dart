@@ -11,6 +11,9 @@ import 'package:aladin/data/store.dart';
 import 'package:aladin/models/customer.dart';
 import 'package:aladin/models/enums.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
+// ignore: depend_on_referenced_packages
+import 'package:cloud_firestore_platform_interface/cloud_firestore_platform_interface.dart'
+    show FieldValuePlatform;
 import 'package:firebase_storage/firebase_storage.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -26,11 +29,23 @@ typedef _Rows = Map<String, Map<String, dynamic>>;
 Map<String, dynamic> _copy(Map<String, dynamic> m) =>
     jsonDecode(jsonEncode(m)) as Map<String, dynamic>;
 
+/// Kaj pomeni `FieldValue` — v testih ga preberemo iz platformske ovojnice.
+({String type, dynamic value}) _fieldValue(FieldValue v) {
+  final d = FieldValuePlatform.getDelegate(v) as dynamic;
+  return (type: (d.type as Enum).name, value: d.value);
+}
+
 class _Op {
   _Op.set(this.collection, this.id, this.data, {this.merge = false})
-    : delete = false;
+    : delete = false,
+      update = false;
+  _Op.update(this.collection, this.id, this.data)
+    : delete = false,
+      update = true,
+      merge = false;
   _Op.delete(this.collection, this.id)
     : delete = true,
+      update = false,
       data = null,
       merge = false;
 
@@ -38,6 +53,7 @@ class _Op {
   final String id;
   final Map<String, dynamic>? data;
   final bool delete;
+  final bool update;
   final bool merge;
 
   String get key => '$collection/$id';
@@ -49,6 +65,12 @@ class _FakeDb extends Fake implements FirebaseFirestore {
 
   /// En vnos na `commit()`: ključi zapisanih dokumentov, npr. `items/1-2`.
   final batches = <List<String>>[];
+
+  /// Polja, ki jih je zadnji `update` poslal za posamezen dokument.
+  final updatedFields = <String, Set<String>>{};
+
+  /// Napake, ki jih je strežnik vrnil na `commit()`.
+  final rejected = <FirebaseException>[];
 
   bool online = true;
   final _pending = <(List<_Op>, Completer<void>)>[];
@@ -62,11 +84,45 @@ class _FakeDb extends Fake implements FirebaseFirestore {
     _rows(local, collection)[id] = _copy(json);
   }
 
+  /// Strežnik zavrne `update` dokumenta, ki ne obstaja.
+  bool _missingTarget(Map<String, _Rows> db, List<_Op> ops) => ops.any(
+    (o) => o.update && !_rows(db, o.collection).containsKey(o.id),
+  );
+
   void _apply(Map<String, _Rows> db, List<_Op> ops) {
     for (final op in ops) {
       final rows = _rows(db, op.collection);
       if (op.delete) {
         rows.remove(op.id);
+      } else if (op.update) {
+        final doc = rows[op.id]!;
+        for (final e in op.data!.entries) {
+          final v = e.value;
+          if (v is FieldValue) {
+            final f = _fieldValue(v);
+            final list = [...(doc[e.key] as List? ?? const [])];
+            switch (f.type) {
+              case 'delete':
+                doc.remove(e.key);
+              case 'arrayUnion':
+                for (final x in f.value as List) {
+                  final copy = jsonDecode(jsonEncode(x));
+                  if (!list.any((y) => jsonEncode(y) == jsonEncode(copy))) {
+                    list.add(copy);
+                  }
+                }
+                doc[e.key] = list;
+              case 'arrayRemove':
+                final gone = [for (final x in f.value as List) jsonEncode(x)];
+                list.removeWhere((y) => gone.contains(jsonEncode(y)));
+                doc[e.key] = list;
+              default:
+                throw UnimplementedError(f.type);
+            }
+          } else {
+            doc[e.key] = jsonDecode(jsonEncode(v));
+          }
+        }
       } else if (op.merge) {
         rows[op.id] = {...?rows[op.id], ..._copy(op.data!)};
       } else {
@@ -83,9 +139,47 @@ class _FakeDb extends Fake implements FirebaseFirestore {
     }
   }
 
+  /// Strežnik zapis zavrne: ničesar ne zapiše, telefon pa se vrne na
+  /// strežniški pogled (Firestore ob zavrnjenem zapisu prekliče lokalni zapis).
+  FirebaseException _reject(List<_Op> ops) {
+    final error = FirebaseException(
+      plugin: 'cloud_firestore',
+      code: 'not-found',
+    );
+    rejected.add(error);
+    for (final c in ops.map((o) => o.collection).toSet()) {
+      local[c] = {
+        for (final r in _rows(server, c).entries) r.key: _copy(r.value),
+      };
+    }
+    _notify(ops.map((o) => o.collection));
+    return error;
+  }
+
+  /// Zbirka `history` je samo dodajanje; pravila je lahko še ne dovoljujejo.
+  bool historyRejected = false;
+
   Future<void> commit(List<_Op> ops) {
+    if (ops.every((o) => o.collection == 'history')) {
+      if (historyRejected) {
+        return Future<void>.error(
+          FirebaseException(
+            plugin: 'cloud_firestore',
+            code: 'permission-denied',
+          ),
+        );
+      }
+      _apply(local, ops);
+      return Future<void>.delayed(
+        const Duration(milliseconds: 5),
+        () => _apply(server, ops),
+      );
+    }
     batches.add([for (final o in ops) o.key]);
-    _apply(local, ops);
+    for (final o in ops.where((o) => o.update)) {
+      updatedFields[o.key] = o.data!.keys.toSet();
+    }
+    if (!_missingTarget(local, ops)) _apply(local, ops);
     _notify(ops.map((o) => o.collection));
     if (!online) {
       final c = Completer<void>();
@@ -93,10 +187,10 @@ class _FakeDb extends Fake implements FirebaseFirestore {
       return c.future;
     }
     // Potrditev strežnika pride PO lokalnem posnetku.
-    return Future<void>.delayed(
-      const Duration(milliseconds: 5),
-      () => _apply(server, ops),
-    );
+    return Future<void>.delayed(const Duration(milliseconds: 5), () {
+      if (_missingTarget(server, ops)) throw _reject(ops);
+      _apply(server, ops);
+    });
   }
 
   /// Drug telefon (ali karkoli drugega) spremeni dokument na strežniku.
@@ -115,11 +209,30 @@ class _FakeDb extends Fake implements FirebaseFirestore {
     }
   }
 
+  /// Drug telefon izbriše dokument na strežniku.
+  void remoteDelete(String collection, String id, {bool deliver = true}) {
+    _rows(server, collection).remove(id);
+    if (deliver) {
+      _rows(local, collection).remove(id);
+      _notify([collection]);
+    }
+  }
+
+  /// Telefon izgubi signal (poslušalci to javijo kot "iz predpomnilnika").
+  void goOffline() {
+    online = false;
+    _notify(['meta']);
+  }
+
   /// Telefon spet dobi signal: čakajoči zapisi gredo na strežnik po vrsti,
   /// nato telefon prejme strežniško stanje.
   void reconnect() {
     online = true;
     for (final (ops, c) in _pending) {
+      if (_missingTarget(server, ops)) {
+        c.completeError(_reject(ops));
+        continue;
+      }
       _apply(server, ops);
       c.complete();
     }
@@ -155,11 +268,20 @@ class _QSnap extends Fake implements QuerySnapshot<Map<String, dynamic>> {
   final List<QueryDocumentSnapshot<Map<String, dynamic>>> docs;
 }
 
+class _Meta extends Fake implements SnapshotMetadata {
+  _Meta(this.isFromCache);
+  @override
+  final bool isFromCache;
+}
+
 class _DSnap extends Fake implements DocumentSnapshot<Map<String, dynamic>> {
-  _DSnap(this._data);
+  _DSnap(this._data, {bool fromCache = false}) : _meta = _Meta(fromCache);
   final Map<String, dynamic>? _data;
+  final SnapshotMetadata _meta;
   @override
   Map<String, dynamic>? data() => _data;
+  @override
+  SnapshotMetadata get metadata => _meta;
 }
 
 class _FakeCollection extends Fake
@@ -167,6 +289,9 @@ class _FakeCollection extends Fake
   _FakeCollection(this.db, this.name);
   final _FakeDb db;
   final String name;
+
+  @override
+  String get id => name;
 
   QuerySnapshot<Map<String, dynamic>> _snap() => _QSnap([
     for (final r in db._rows(db.local, name).values) _QDoc(_copy(r)),
@@ -205,7 +330,7 @@ class _FakeDoc extends Fake implements DocumentReference<Map<String, dynamic>> {
   String get path => '$col/$docId';
 
   DocumentSnapshot<Map<String, dynamic>> _snap() =>
-      _DSnap(db._rows(db.local, col)[docId]);
+      _DSnap(db._rows(db.local, col)[docId], fromCache: !db.online);
 
   @override
   Future<DocumentSnapshot<Map<String, dynamic>>> get([
@@ -244,10 +369,16 @@ class _FakeBatch extends Fake implements WriteBatch {
       _Op.set(
         d.col,
         d.docId,
-        data as Map<String, dynamic>,
+        _plain(data as Map<String, dynamic>),
         merge: options?.merge ?? false,
       ),
     );
+  }
+
+  @override
+  void update<T>(DocumentReference<T> document, T data) {
+    final d = document as _FakeDoc;
+    ops.add(_Op.update(d.col, d.docId, data as Map<String, dynamic>));
   }
 
   @override
@@ -260,6 +391,11 @@ class _FakeBatch extends Fake implements WriteBatch {
   Future<void> commit() => db.commit(ops);
 }
 
+/// `FieldValue.serverTimestamp()` je v fake bazi samo besedilo.
+Map<String, dynamic> _plain(Map<String, dynamic> m) => {
+  for (final e in m.entries) e.key: e.value is FieldValue ? 'SERVER' : e.value,
+};
+
 class _FakeStorage extends Fake implements FirebaseStorage {}
 
 // ---------------------------------------------------------------------------
@@ -270,6 +406,7 @@ Future<void> _settle() =>
 void main() {
   group('Repository + FirestoreStore', _repositoryTests);
   group('FirestoreStore', _storeTests);
+  group('changedFields', _changedFieldsTests);
 }
 
 void _storeTests() {
@@ -459,5 +596,131 @@ void _repositoryTests() {
       'DRUGI TELEFON',
       reason: 'delo drugega telefona ne sme biti povoženo',
     );
+  });
+
+  test(
+    'telefon z zastarelim pogledom piše samo polje, ki ga je spremenil',
+    () async {
+      final ids = pieces();
+      final other = ids[3];
+
+      touch(ids[0], 'prva');
+      await _settle();
+
+      // Drug telefon vpiše opombo, ta telefon je ne dobi.
+      db.remoteWrite(
+        'items',
+        other,
+        remoteVersion(other, 'DRUGI TELEFON'),
+        deliver: false,
+      );
+
+      // Ta telefon pa za isti kos popravi stanje preproge.
+      repo.updateItemNotes(other, condition: 'madež');
+      await _settle();
+
+      expect(db.updatedFields['items/$other'], {'condition'});
+      final onServer = db.server['items']![other]!;
+      expect(onServer['condition'], 'madež');
+      expect(
+        onServer['notes'],
+        'DRUGI TELEFON',
+        reason: 'opomba drugega telefona ne sme biti povožena',
+      );
+    },
+  );
+
+  test(
+    'kosa, ki ga je drug telefon izbrisal, zastarel telefon ne obudi',
+    () async {
+      final ids = pieces();
+      final gone = ids[3];
+
+      db.remoteDelete('items', gone, deliver: false);
+
+      touch(gone, 'zastarelo');
+      await _settle();
+
+      expect(
+        db.server['items']!.containsKey(gone),
+        isFalse,
+        reason: 'napol prazen dokument bi podrl branje baze',
+      );
+      expect(db.rejected, hasLength(1));
+      expect(
+        repo.syncStatus.state.failed,
+        1,
+        reason: 'zavrnjen zapis mora biti viden uporabniku',
+      );
+    },
+  );
+
+  test('izguba povezave se pokaže, vrnitev jo skrije', () async {
+    final r = Repository(
+      FirestoreStore(firestore: db, storage: _FakeStorage()),
+      offlineDelay: const Duration(milliseconds: 20),
+    );
+    await r.init();
+    await _settle();
+    expect(r.syncStatus.state.offline, isFalse);
+
+    db.goOffline();
+    await Future<void>.delayed(const Duration(milliseconds: 80));
+    expect(r.syncStatus.state.offline, isTrue);
+
+    db.reconnect();
+    await _settle();
+    expect(r.syncStatus.state.offline, isFalse);
+    r.dispose();
+  });
+}
+
+void _changedFieldsTests() {
+  test('nespremenjen dokument nima polj za zapis', () {
+    expect(
+      changedFields(
+        {
+          'a': 1,
+          'b': [1, 2],
+        },
+        {
+          'a': 1,
+          'b': [1, 2],
+        },
+      ),
+      isEmpty,
+    );
+  });
+
+  test('vrne samo spremenjena polja, seznami in zapisi v celoti', () {
+    final patch = changedFields(
+      {
+        'status': 'drying',
+        'notes': '',
+        'history': [
+          {'s': 'a'},
+        ],
+        'proof': {'x': 1, 'y': 2},
+      },
+      {
+        'status': 'finishing',
+        'notes': '',
+        'history': [
+          {'s': 'a'},
+          {'s': 'b'},
+        ],
+        'proof': {'x': 1, 'y': 2},
+      },
+    );
+    expect(patch.keys.toSet(), {'status', 'history'});
+    expect(patch['status'], 'finishing');
+    expect((patch['history'] as List).length, 2);
+  });
+
+  test('polje, ki ga ni več, se izbriše; novo polje se doda', () {
+    final patch = changedFields({'a': 1, 'gone': 2}, {'a': 1, 'new': 3});
+    expect(patch['new'], 3);
+    expect(patch['gone'], isA<FieldValue>());
+    expect(patch.containsKey('a'), isFalse);
   });
 }

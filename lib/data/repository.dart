@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:uuid/uuid.dart';
 
@@ -16,6 +17,7 @@ import 'app_state.dart';
 import 'order_phases.dart';
 import 'seed.dart';
 import 'store.dart';
+import 'sync_status.dart';
 
 const _uuid = Uuid();
 
@@ -23,16 +25,29 @@ const _uuid = Uuid();
 class Repository extends StateNotifier<AppState> {
   Repository(
     this._store, {
+    SyncStatusNotifier? syncStatus,
     this.watchRetryDelay = const Duration(seconds: 15),
-  }) : super(const AppState());
+    this.offlineDelay = const Duration(seconds: 5),
+  })  : syncStatus = syncStatus ?? SyncStatusNotifier(),
+        super(const AppState());
 
   final DataStore _store;
+
+  /// Kaj telefon ve o shranjevanju (čakajoči, zavrnjeni zapisi, brez povezave).
+  final SyncStatusNotifier syncStatus;
+
+  /// Kako dolgo mora povezava manjkati, preden to pokažemo. Ob zagonu Firestore
+  /// najprej vrne predpomnilnik, zato kratek izpad ni opozorilo.
+  final Duration offlineDelay;
 
   /// Čez koliko časa poskusimo znova poslušati bazo, če je poslušalec umrl.
   final Duration watchRetryDelay;
   bool _loaded = false;
   StreamSubscription<AppState>? _remoteSub;
+  StreamSubscription<bool>? _connectionSub;
   Timer? _watchRetry;
+  Timer? _offlineTimer;
+  int _pendingSaves = 0;
 
   bool get isLoaded => _loaded;
 
@@ -52,6 +67,7 @@ class Repository extends StateNotifier<AppState> {
   void _watchRemote() {
     _watchRetry?.cancel();
     _remoteSub?.cancel();
+    _watchConnection();
     _remoteSub = _store.watch().listen(
       (remote) {
         if (!mounted) return;
@@ -76,10 +92,38 @@ class Repository extends StateNotifier<AppState> {
     );
   }
 
+  void _watchConnection() {
+    _connectionSub?.cancel();
+    _connectionSub = _store.watchConnection().listen(
+      (connected) {
+        if (connected) {
+          _offlineTimer?.cancel();
+          _offlineTimer = null;
+          _setSync((s) => s.copyWith(offline: false));
+        } else {
+          _offlineTimer ??= Timer(offlineDelay, () {
+            _offlineTimer = null;
+            _setSync((s) => s.copyWith(offline: true));
+          });
+        }
+      },
+      onError: (Object _) {},
+    );
+  }
+
+  void _setSync(SyncStatus Function(SyncStatus current) change) {
+    if (mounted && syncStatus.mounted) syncStatus.update(change);
+  }
+
+  /// Opozorilo o zavrnjenih zapisih je prebrano.
+  void dismissSaveErrors() => _setSync((s) => s.copyWith(failed: 0));
+
   @override
   void dispose() {
     _watchRetry?.cancel();
+    _offlineTimer?.cancel();
     _remoteSub?.cancel();
+    _connectionSub?.cancel();
     super.dispose();
   }
 
@@ -88,7 +132,25 @@ class Repository extends StateNotifier<AppState> {
   void _commit(AppState next) {
     final previous = state;
     state = next;
-    _store.save(next, previous: previous);
+    _track(_store.save(next, previous: previous));
+  }
+
+  /// Šteje zapise, ki čakajo na strežnik, in zapomni zavrnjene. Zavrnjen zapis
+  /// (pravila, izbrisan dokument, napaka podpisa) bi sicer ostal neviden:
+  /// telefon bi kazal spremembo, ki je v bazi ni.
+  void _track(Future<void> save) {
+    _pendingSaves++;
+    _setSync((s) => s.copyWith(pending: _pendingSaves));
+    save.then<void>(
+      (_) {},
+      onError: (Object error, StackTrace stack) {
+        debugPrint('Shranjevanje ni uspelo: $error\n$stack');
+        _setSync((s) => s.copyWith(failed: s.failed + 1));
+      },
+    ).whenComplete(() {
+      _pendingSaves--;
+      _setSync((s) => s.copyWith(pending: _pendingSaves));
+    });
   }
 
   AppUser get _actor =>

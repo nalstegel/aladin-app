@@ -1380,17 +1380,40 @@ Firestore je „zadnji zapis zmaga", brez zgodovine. To pojasni tudi odarhiviran
    Prej bi na novo nameščen telefon brez signala zapisal demo podatke in
    ponastavil števce naročil; zdaj strežnik to potrdi, sicer zaslon z napako.
 
+5. **Zapis samo spremenjenih polj** (`changedFields()` v `store.dart`): nov dokument
+   se zapiše v celoti, obstoječ se **posodobi** (`update`) samo v poljih, ki jih je
+   ta sprememba spremenila. Zastarel telefon, ki popravi opombo kosa, ne povozi
+   statusa ali mer, ki jih je vnesel drug telefon. `update`, ne `set` z `merge`:
+   če je dokument medtem izbrisal drug telefon, `update` ne uspe, `set` pa bi ga
+   vrnil kot napol prazen dokument, ki ga `fromJson` ne zna prebrati. Seznami
+   (`history`, `extras`) in gnezdeni zapisi se zamenjajo v celoti.
+6. **Stanje shranjevanja je vidno** (`data/sync_status.dart`, `ui/widgets/sync_banner.dart`,
+   trak nad spodnjo vrstico v `AppShell`): `Repository._track` šteje čakajoče zapise
+   in zapomni zavrnjene (trak ostane, dokler ga zaposleni ne potrdi); `DataStore.watchConnection()`
+   (Firestore `metadata.isFromCache` na `meta/counters`) pokaže „Brez povezave" po
+   5 s izpada. Trak zavrnjenega zapisa je namenoma temen in ne rdeč: rdeča je po V8
+   rezervirana za zamujen lasten prevzem.
+
 Testi: `test/firestore_store_test.dart` (ponarejen Firestore z lokalnim pogledom,
-zakasnjeno potrditvijo in načinom brez povezave), dopolnjen `test/sync_test.dart`.
+zakasnjeno potrditvijo, načinom brez povezave, `update` in zavrnitvijo zapisa),
+`test/sync_test.dart`, `test/sync_banner_test.dart`.
+
+Testi: `test/firestore_store_test.dart` (ponarejen Firestore z lokalnim pogledom,
+zakasnjeno potrditvijo, načinom brez povezave, `update` in zavrnitvijo zapisa),
+`test/sync_test.dart`, `test/sync_banner_test.dart`.
 
 **Še odprto — namenoma ni popravljeno:**
 - Posodobiti je treba **vse** telefone. Stara različica aplikacije ima napako še
   naprej in lahko povozi delo telefonov z novo.
-- Ostaja „zadnji zapis zmaga" na ravni enega dokumenta: telefon z zastarelim
-  pogledom, ki spremeni kos X, prepiše X v celoti. Zmanjšano z ene zbirke na en
-  dokument. Polna rešitev bi bila pisanje samo spremenjenih polj ali verzije.
-- Neuspel zapis se ne pokaže uporabniku (`_commit` ne čaka na `save`).
-- Ni kazalnika „brez povezave / čakajo zapisi" v UI.
+- Dva telefona, ki spremenita **isto polje** istega dokumenta, še vedno „zadnji
+  zapis zmaga". Posebej `history`: zastarel telefon zamenja ves seznam dogodkov.
+- Status naročila se izpelje iz kosov na telefonu, ki piše; če ima zastarele kose,
+  zapiše zastarel status naročila, dokler naslednja sprememba kosa ne sproži
+  `_recompute`.
+- Če drug telefon izbriše dokument, zastarel `update` zavrne **cel paket** (ves
+  zapis te spremembe), uporabnik pa vidi samo trak „Nekaterih sprememb ni bilo
+  mogoče shraniti".
+- Zavrnjenega zapisa aplikacija ne ponovi sama; zaposleni ga mora vnesti znova.
 - Zapis podpisa (Storage) pred `commit` lahko prehiti kasnejši zapis istega
   naročila; redko, ni obravnavano.
 - Priporočeno v Firebase konzoli: vklopiti Point-in-time recovery (Firestore →

@@ -26,6 +26,8 @@ class _FakeSyncStore implements DataStore {
   @override
   Future<void> save(AppState state, {AppState? previous}) async {
     saveCount++;
+    await holdSaves?.future;
+    if (failSaves) throw StateError('permission-denied');
     _saved = state;
   }
 
@@ -38,6 +40,19 @@ class _FakeSyncStore implements DataStore {
     return _controller.stream;
   }
 
+  final _connection = StreamController<bool>.broadcast();
+
+  @override
+  Stream<bool> watchConnection() => _connection.stream;
+
+  void pushConnection(bool connected) => _connection.add(connected);
+
+  /// Zapis, ki ga baza zavrne.
+  bool failSaves = false;
+
+  /// Zapis, ki čaka na potrditev strežnika (brez signala se ne zgodi).
+  Completer<void>? holdSaves;
+
   /// Firestore ob napaki poslušalca zaklene — simulira to.
   void pushError(Object error) => _controller.addError(error);
 
@@ -45,7 +60,10 @@ class _FakeSyncStore implements DataStore {
   /// ker je ta stvar posamezne naprave.
   void pushRemote(AppState state) => _controller.add(state);
 
-  Future<void> dispose() => _controller.close();
+  Future<void> dispose() async {
+    await _controller.close();
+    await _connection.close();
+  }
 }
 
 /// Ustvari stanje, kakršno pride iz Firestora — torej brez `currentUserId`.
@@ -162,6 +180,61 @@ void main() {
     await Future<void>.delayed(const Duration(milliseconds: 80));
 
     expect(store.watchCount, before + 1);
+    fast.dispose();
+  });
+
+  test('zavrnjen zapis se pokaže in ostane, dokler ga zaposleni ne potrdi',
+      () async {
+    await Future<void>.delayed(Duration.zero); // zapis iz setUp je končan
+    store.failSaves = true;
+    repo.setCurrentUser('u-nal');
+    await Future<void>.delayed(Duration.zero);
+
+    expect(repo.syncStatus.state.failed, 1,
+        reason: 'telefon bi sicer kazal spremembo, ki je v bazi ni');
+    expect(repo.syncStatus.state.needsAttention, isTrue);
+
+    repo.dismissSaveErrors();
+    expect(repo.syncStatus.state.failed, 0);
+  });
+
+  test('zapis, ki čaka na strežnik, se šteje, potrjen se odšteje', () async {
+    await Future<void>.delayed(Duration.zero); // zapis iz setUp je končan
+    store.holdSaves = Completer<void>();
+    repo.setCurrentUser('u-nal');
+    expect(repo.syncStatus.state.pending, 1);
+
+    store.holdSaves!.complete();
+    await Future<void>.delayed(Duration.zero);
+    expect(repo.syncStatus.state.pending, 0);
+    expect(repo.syncStatus.state.failed, 0);
+  });
+
+  test('izpad povezave se pokaže po premoru, vrnitev ga skrije', () async {
+    final fast = Repository(
+      store,
+      offlineDelay: const Duration(milliseconds: 20),
+    );
+    await fast.init();
+
+    store.pushConnection(false);
+    await Future<void>.delayed(Duration.zero);
+    expect(fast.syncStatus.state.offline, isFalse,
+        reason: 'ob zagonu Firestore najprej vrne predpomnilnik');
+
+    await Future<void>.delayed(const Duration(milliseconds: 60));
+    expect(fast.syncStatus.state.offline, isTrue);
+
+    store.pushConnection(true);
+    await Future<void>.delayed(Duration.zero);
+    expect(fast.syncStatus.state.offline, isFalse);
+
+    // Kratek izpad (manj kot premor) ne sme utripati.
+    store.pushConnection(false);
+    await Future<void>.delayed(const Duration(milliseconds: 5));
+    store.pushConnection(true);
+    await Future<void>.delayed(const Duration(milliseconds: 60));
+    expect(fast.syncStatus.state.offline, isFalse);
     fast.dispose();
   });
 }

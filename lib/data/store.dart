@@ -26,6 +26,7 @@ abstract class DataStore {
   /// signala, mrtev poslušalec), zato bi vsak zapis dokumenta, ki ga ta
   /// sprememba ni zadela, povozil delo drugih telefonov.
   Future<void> save(AppState state, {required AppState previous});
+
   Future<void> clear();
 
   /// Tok sprememb, ki so jih naredile DRUGE naprave.
@@ -36,6 +37,12 @@ abstract class DataStore {
   /// Emitirano stanje NE vsebuje `currentUserId` — kdo je prijavljen, je
   /// stvar posamezne naprave. Za to poskrbi [Repository].
   Stream<AppState> watch() => const Stream<AppState>.empty();
+
+  /// `true`, dokler telefon doseže strežnik, `false`, ko ga ne več.
+  ///
+  /// Shrambe brez strežnika vrnejo prazen tok — takrat se stanje povezave
+  /// ne prikazuje.
+  Stream<bool> watchConnection() => const Stream<bool>.empty();
 }
 
 /// Shramba v pomnilniku — uporabna v testih.
@@ -54,6 +61,9 @@ class InMemoryStore implements DataStore {
 
   @override
   Stream<AppState> watch() => const Stream<AppState>.empty();
+
+  @override
+  Stream<bool> watchConnection() => const Stream<bool>.empty();
 }
 
 /// Lokalni zapis stanja v JSON datoteko na napravi.
@@ -95,6 +105,48 @@ class LocalStore implements DataStore {
 
   @override
   Stream<AppState> watch() => const Stream<AppState>.empty();
+
+  @override
+  Stream<bool> watchConnection() => const Stream<bool>.empty();
+}
+
+/// Polja, ki se med [before] in [after] razlikujejo (najvišja raven).
+///
+/// Vrednost polja je nova vrednost celotnega polja (seznami in gnezdeni
+/// zapisi se zamenjajo v celoti); polje, ki ga v [after] ni več, dobi
+/// `FieldValue.delete()`. Prazen rezultat pomeni, da se dokument ni spremenil.
+Map<String, Object?> changedFields(
+  Map<String, dynamic> before,
+  Map<String, dynamic> after,
+) {
+  final patch = <String, Object?>{};
+  for (final e in after.entries) {
+    if (!before.containsKey(e.key) || !_jsonEquals(before[e.key], e.value)) {
+      patch[e.key] = e.value;
+    }
+  }
+  for (final key in before.keys) {
+    if (!after.containsKey(key)) patch[key] = FieldValue.delete();
+  }
+  return patch;
+}
+
+bool _jsonEquals(Object? a, Object? b) {
+  if (a is Map && b is Map) {
+    if (a.length != b.length) return false;
+    for (final k in a.keys) {
+      if (!b.containsKey(k) || !_jsonEquals(a[k], b[k])) return false;
+    }
+    return true;
+  }
+  if (a is List && b is List) {
+    if (a.length != b.length) return false;
+    for (var i = 0; i < a.length; i++) {
+      if (!_jsonEquals(a[i], b[i])) return false;
+    }
+    return true;
+  }
+  return a == b;
 }
 
 /// Skupna shramba v Firebase — vsi zaposleni na vseh telefonih delijo isto
@@ -180,6 +232,14 @@ class FirestoreStore implements DataStore {
   /// spremembe. Lastne zapise vidimo takoj (Firestore jih v posnetek doda
   /// še preden jih strežnik potrdi), zato tok ne "povozi" sprememb, ki jih
   /// je pravkar naredil ta telefon.
+  /// Firestore ob izgubi povezave (po nekaj sekundah) javi, da je posnetek
+  /// samo iz predpomnilnika; ko se povezava vrne, javi spet strežniški.
+  @override
+  Stream<bool> watchConnection() => _counters
+      .snapshots(includeMetadataChanges: true)
+      .map((s) => !s.metadata.isFromCache)
+      .handleError((Object _) {});
+
   @override
   Stream<AppState> watch() {
     List<Customer>? customers;
@@ -286,6 +346,27 @@ class FirestoreStore implements DataStore {
   Future<void> save(AppState state, {required AppState previous}) async {
     final writes = <void Function(WriteBatch)>[];
 
+    // Nov dokument se zapiše v celoti. Obstoječ se POSODOBI samo v poljih, ki
+    // jih je ta sprememba spremenila: telefon z zastarelim pogledom, ki
+    // npr. popravi opombo kosa, tako ne povozi statusa ali mer, ki jih je
+    // medtem vnesel drug telefon. `update` (ne `set` z merge) je namenoma:
+    // če je dokument medtem izbrisal drug telefon, `update` ne uspe, `set`
+    // pa bi ga vrnil kot napol prazen dokument, ki ga aplikacija ne zna brati.
+    void queue(
+      CollectionReference<Map<String, dynamic>> col,
+      String id,
+      Map<String, dynamic>? before,
+      Map<String, dynamic> after,
+    ) {
+      if (before == null) {
+        writes.add((b) => b.set(col.doc(id), after));
+        return;
+      }
+      final patch = changedFields(before, after);
+      if (patch.isEmpty) return;
+      writes.add((b) => b.update(col.doc(id), patch));
+    }
+
     // Piše samo zapise, ki se med [previous] in [state] dejansko razlikujejo.
     // Repository ob vsaki spremembi zamenja samo prizadete objekte,
     // nedotaknjeni obdržijo isto referenco — identical() torej zanesljivo
@@ -308,9 +389,9 @@ class FirestoreStore implements DataStore {
       for (final entity in newList) {
         final id = idOf(entity);
         newIds.add(id);
-        if (identical(oldById[id], entity)) continue;
-        final data = toJson(entity);
-        writes.add((b) => b.set(col.doc(id), data));
+        final old = oldById[id];
+        if (identical(old, entity)) continue;
+        queue(col, id, old == null ? null : toJson(old), toJson(entity));
       }
       for (final id in oldById.keys) {
         if (newIds.contains(id)) continue;
@@ -348,8 +429,8 @@ class FirestoreStore implements DataStore {
             )
             .toJson();
       }
-      final id = order.id;
-      writes.add((b) => b.set(_orders.doc(id), payload));
+      final old = oldOrdersById[order.id];
+      queue(_orders, order.id, old?.toJson(), payload);
     }
     // Ta zanka za razliko od diff() zgoraj ne zna brisati — brez tega bi
     // izbrisano naročilo ostalo v bazi, ob naslednjem posnetku se vrnilo na

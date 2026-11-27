@@ -8,6 +8,7 @@ import 'dashboard/dashboard_screen.dart';
 import 'more/more_screen.dart';
 import 'orders/orders_screen.dart';
 import 'scanner/scanner_screen.dart';
+import 'widgets/sync_banner.dart';
 
 /// Ogrodje z ročno izdelano spodnjo vrstico — sredinski gumb je skener,
 /// ker je to dejanje, ki se v obratu ponovi največkrat.
@@ -32,9 +33,15 @@ class AppShell extends ConsumerWidget {
           const MoreScreen(),
         ],
       ),
-      bottomNavigationBar: _BottomBar(
-        index: index,
-        onSelect: (i) => ref.read(shellTabProvider.notifier).state = i,
+      bottomNavigationBar: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          const SyncBanner(),
+          _BottomBar(
+            index: index,
+            onSelect: (i) => ref.read(shellTabProvider.notifier).state = i,
+          ),
+        ],
       ),
     );
   }

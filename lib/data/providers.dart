@@ -10,12 +10,21 @@ import '../models/rug_item.dart';
 import 'app_state.dart';
 import 'repository.dart';
 import 'store.dart';
+import 'sync_status.dart';
 
 final storeProvider = Provider<DataStore>((ref) => FirestoreStore());
 
+final syncStatusProvider =
+    StateNotifierProvider<SyncStatusNotifier, SyncStatus>(
+  (ref) => SyncStatusNotifier(),
+);
+
 final repositoryProvider =
     StateNotifierProvider<Repository, AppState>((ref) {
-  return Repository(ref.watch(storeProvider));
+  return Repository(
+    ref.watch(storeProvider),
+    syncStatus: ref.read(syncStatusProvider.notifier),
+  );
 });
 
 /// Naloži shranjene podatke, preden pokažemo aplikacijo.
