@@ -1165,13 +1165,6 @@ class Repository extends StateNotifier<AppState> {
     ));
   }
 
-  // --------------------------------------------------------------- razvojno
-
-  Future<void> resetToSeed() async {
-    await _store.clear();
-    _commit(buildSeedState());
-  }
-
   // -------------------------------------------------------------- izpeljava
 
   /// Status, ki ga naročilo mora imeti glede na svoje kose, ali null, če ga ne

@@ -34,9 +34,6 @@ class _FakeSyncStore implements DataStore {
   }
 
   @override
-  Future<void> clear() async => _saved = null;
-
-  @override
   Stream<AppState> watch() {
     watchCount++;
     return _controller.stream;

@@ -1459,14 +1459,17 @@ zakasnjeno potrditvijo, načinom brez povezave, `update` in zavrnitvijo zapisa),
     pred to spremembo, polja ni: tam štejejo obstoječi kosi (številka zadnjega,
     odstranjenega kosa se lahko ponovi).
 
+15. **„Ponastavi demo podatke“ je odstranjen** (Več → Nastavitve → Podatki,
+    `Repository.resetToSeed`, `DataStore.clear`): ob vpisu PONASTAVI je admin pobrisal
+    celotno skupno bazo vseh zaposlenih; v živi aplikaciji je to naložena puška. Demo
+    podatki se naložijo še vedno, a samo ob prvem zagonu na prazni bazi.
+
 Testi: `test/firestore_store_test.dart` (ponarejen Firestore z lokalnim pogledom,
 zakasnjeno potrditvijo, načinom brez povezave, `update`, `arrayUnion`, zavrnitvijo
 zapisa in zbirko `history`), `test/sync_test.dart`, `test/sync_banner_test.dart`,
 `test/history_and_merge_test.dart`, `functions/test/history_restore.test.js`.
 
 **Še odprto — namenoma ni popravljeno (odločitev lastnika):**
-- `Repository.resetToSeed` / Več → Nastavitve → „Ponastavi demo podatke" (admin,
-  vpis PONASTAVI) pobriše CELO bazo; v živi aplikaciji je to naložena puška.
 - Pravila: vsak prijavljen zaposleni sme brisati/spreminjati vse dokumente.
 - Nenaložene spremembe brez signala (trak „V čakalni vrsti: N") se izgubijo, če se
   aplikacija odstrani ali se izbrišejo njeni podatki, preden se povezava vrne.

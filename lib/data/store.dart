@@ -49,8 +49,6 @@ abstract class DataStore {
   /// Enako za številko novega kosa v obstoječem naročilu (`LJ-005-4`).
   Future<int> reserveItemIndex(String orderId, {required int localNext});
 
-  Future<void> clear();
-
   /// Tok sprememb, ki so jih naredile DRUGE naprave.
   ///
   /// Shrambe brez sinhronizacije (lokalna datoteka, pomnilnik) vrnejo prazen
@@ -88,9 +86,6 @@ class InMemoryStore implements DataStore {
   @override
   Future<int> reserveItemIndex(String orderId, {required int localNext}) async =>
       localNext;
-
-  @override
-  Future<void> clear() async => _state = null;
 
   @override
   Stream<AppState> watch() => const Stream<AppState>.empty();
@@ -140,12 +135,6 @@ class LocalStore implements DataStore {
   @override
   Future<int> reserveItemIndex(String orderId, {required int localNext}) async =>
       localNext;
-
-  @override
-  Future<void> clear() async {
-    final f = await _resolve();
-    if (await f.exists()) await f.delete();
-  }
 
   @override
   Stream<AppState> watch() => const Stream<AppState>.empty();
@@ -761,27 +750,5 @@ class FirestoreStore implements DataStore {
     final ref = _storage.ref('signatures/$orderId.png');
     await ref.putData(bytes, SettableMetadata(contentType: 'image/png'));
     return ref.getDownloadURL();
-  }
-
-  @override
-  Future<void> clear() async {
-    for (final col in [
-      _customers,
-      _orders,
-      _items,
-      _rugTypes,
-      _extraTemplates,
-      _users,
-    ]) {
-      final snap = await col.get();
-      for (var i = 0; i < snap.docs.length; i += 400) {
-        final chunk = _db.batch();
-        for (final d in snap.docs.skip(i).take(400)) {
-          chunk.delete(d.reference);
-        }
-        await chunk.commit();
-      }
-    }
-    await _counters.delete();
   }
 }

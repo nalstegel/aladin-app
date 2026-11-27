@@ -54,8 +54,9 @@ flutter run
 ```
 
 Ob prvem zagonu se naložijo demo podatki (naročila #1842–#1848, med njimi
-primer iz koncepta: Novak, 3 kosi, 2/3 READY). Ponastaviš jih v zavihku
-**Več → Ponastavi demo podatke**.
+primer iz koncepta: Novak, 3 kosi, 2/3 READY). Ponastavitve v aplikaciji ni:
+pobrisala bi skupno bazo vseh zaposlenih (odstranjena, plan.md §4.20). Za nov
+začetek podatke izbriši v Firebase konzoli.
 
 Testi poslovne logike:
 
