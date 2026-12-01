@@ -7,6 +7,7 @@ import '../../models/enums.dart';
 import '../../models/return_proof.dart';
 import '../scanner/scan_capture_screen.dart';
 import '../widgets/common.dart';
+import '../widgets/form_memory.dart';
 import 'signature_screen.dart';
 
 /// Varovalka pri vračilu: dokler niso poskenirani vsi kosi, se naročila
@@ -29,8 +30,32 @@ class ReturnFlowScreen extends ConsumerStatefulWidget {
   ConsumerState<ReturnFlowScreen> createState() => _ReturnFlowScreenState();
 }
 
-class _ReturnFlowScreenState extends ConsumerState<ReturnFlowScreen> {
+class _ReturnFlowScreenState extends ConsumerState<ReturnFlowScreen>
+    with FormMemory {
   late final _scanned = <String>{...widget.initialScannedIds};
+
+  @override
+  void initState() {
+    super.initState();
+    restoreForm();
+  }
+
+  @override
+  String get formKey => 'vracilo-${widget.orderId}';
+
+  @override
+  String get formVersion => [
+        for (final i in ref.read(repositoryProvider).itemsOf(widget.orderId))
+          '${i.id}:${i.status.name}',
+      ].join('|');
+
+  @override
+  Map<String, dynamic>? formToJson() =>
+      _scanned.isEmpty ? null : {'scanned': _scanned.toList()};
+
+  @override
+  void formFromJson(Map<String, dynamic> j) =>
+      _scanned.addAll((j['scanned'] as List).cast<String>());
 
   @override
   Widget build(BuildContext context) {
@@ -55,6 +80,7 @@ class _ReturnFlowScreenState extends ConsumerState<ReturnFlowScreen> {
       body: ListView(
         padding: const EdgeInsets.fromLTRB(16, 4, 16, 120),
         children: [
+          if (formRestored) const RestoredNote(),
           AppCard(
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,

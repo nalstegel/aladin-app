@@ -13,6 +13,16 @@ String buildOrderId(OrderLocation location, int n) {
   return '${location.code}$cycleSuffix-${seq.toString().padLeft(3, '0')}';
 }
 
+/// Obratno od [buildOrderId]: zaporedno mesto naročila v [location] ali null,
+/// če ID ni s tega območja.
+int? orderSeqOf(OrderLocation location, String id) {
+  final k = _parseId(id);
+  if (k == null || k.index != 0 || k.code != location.code.toUpperCase()) {
+    return null;
+  }
+  return k.cycle * 999 + k.seq;
+}
+
 final _idPattern = RegExp(r'^([A-Za-z]+)(\d*)-(\d+)(?:-(\d+))?$');
 
 /// Razčlenjen ID naročila ("LJ-005", "LJ1-012") ali kosa ("LJ-100-2").

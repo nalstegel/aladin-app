@@ -229,11 +229,15 @@ class UsersScreen extends ConsumerWidget {
   }
 
   Future<void> _signOut(BuildContext context, WidgetRef ref) async {
+    final sync = ref.read(syncStatusProvider);
+    final waiting = sync.pending + sync.stored;
     final ok = await showDialog<bool>(
       context: context,
       builder: (context) => AlertDialog(
         title: const Text('Odjava'),
-        content: const Text(
+        content: Text(
+          '${waiting > 0 ? 'POZOR: $waiting sprememb še ni v bazi. Počakajte, '
+              'da se pošljejo; po odjavi čakajo na vašo ponovno prijavo.\n\n' : ''}'
           'Za nadaljevanje dela se bo treba znova prijaviti s svojim '
           'e-naslovom in geslom.',
         ),

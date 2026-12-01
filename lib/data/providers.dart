@@ -8,11 +8,19 @@ import '../models/enums.dart';
 import '../models/order.dart';
 import '../models/rug_item.dart';
 import 'app_state.dart';
+import 'local_files.dart';
+import 'order_drafts.dart';
+import 'outbox.dart';
 import 'repository.dart';
 import 'store.dart';
 import 'sync_status.dart';
 
-final storeProvider = Provider<DataStore>((ref) => FirestoreStore());
+/// Mapa na napravi; `main` jo nadomesti z [DiskFiles].
+final localFilesProvider = Provider<LocalFiles>((ref) => MemoryFiles());
+
+final storeProvider = Provider<DataStore>(
+  (ref) => FirestoreStore(outbox: Outbox(ref.watch(localFilesProvider))),
+);
 
 final syncStatusProvider =
     StateNotifierProvider<SyncStatusNotifier, SyncStatus>(
@@ -25,6 +33,27 @@ final repositoryProvider =
     ref.watch(storeProvider),
     syncStatus: ref.read(syncStatusProvider.notifier),
   );
+});
+
+/// Naročila, sprejeta brez povezave, ki čakajo na številko.
+final orderDraftsProvider =
+    StateNotifierProvider<OrderDraftsNotifier, List<OrderDraft>>((ref) {
+  final drafts = OrderDraftsNotifier(
+    ref.watch(localFilesProvider),
+    () => ref.read(repositoryProvider.notifier),
+  );
+  // Povezava se je vrnila ali se je zaposleni prijavil.
+  ref.listen(syncStatusProvider.select((s) => s.offline), (_, offline) {
+    if (!offline) drafts.process();
+  });
+  ref.listen(
+    repositoryProvider.select((s) => s.currentUserId),
+    (_, uid) {
+      if (uid != null) drafts.process();
+    },
+    fireImmediately: true,
+  );
+  return drafts;
 });
 
 /// Naloži shranjene podatke, preden pokažemo aplikacijo.

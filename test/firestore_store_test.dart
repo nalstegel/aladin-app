@@ -3,9 +3,13 @@
 
 import 'dart:async';
 import 'dart:convert';
+import 'dart:typed_data';
 
 import 'package:aladin/core/order_id.dart';
 import 'package:aladin/data/app_state.dart';
+import 'package:aladin/data/local_files.dart';
+import 'package:aladin/data/order_drafts.dart';
+import 'package:aladin/data/outbox.dart';
 import 'package:aladin/data/repository.dart';
 import 'package:aladin/data/seed.dart';
 import 'package:aladin/data/store.dart';
@@ -122,6 +126,12 @@ class _FakeDb extends Fake implements FirebaseFirestore {
               default:
                 throw UnimplementedError(f.type);
             }
+          } else if (e.key.contains('.')) {
+            // "returnProof.signatureUrl" spremeni eno polje v gnezdenem zapisu.
+            final path = e.key.split('.');
+            final nested = {...(doc[path[0]] as Map? ?? const {})};
+            nested[path[1]] = v;
+            doc[path[0]] = nested.cast<String, dynamic>();
           } else {
             doc[e.key] = jsonDecode(jsonEncode(v));
           }
@@ -144,10 +154,10 @@ class _FakeDb extends Fake implements FirebaseFirestore {
 
   /// Strežnik zapis zavrne: ničesar ne zapiše, telefon pa se vrne na
   /// strežniški pogled (Firestore ob zavrnjenem zapisu prekliče lokalni zapis).
-  FirebaseException _reject(List<_Op> ops) {
+  FirebaseException _reject(List<_Op> ops, {String code = 'not-found'}) {
     final error = FirebaseException(
       plugin: 'cloud_firestore',
-      code: 'not-found',
+      code: code,
     );
     rejected.add(error);
     for (final c in ops.map((o) => o.collection).toSet()) {
@@ -162,24 +172,23 @@ class _FakeDb extends Fake implements FirebaseFirestore {
   /// Zbirka `history` je samo dodajanje; pravila je lahko še ne dovoljujejo.
   bool historyRejected = false;
 
+  /// Pravila: zapis v zgodovini se sme samo ustvariti, nikoli prepisati.
+  bool _historyDenied(List<_Op> ops) => ops.any(
+    (o) =>
+        o.collection == 'history' &&
+        (historyRejected || _rows(server, 'history').containsKey(o.id)),
+  );
+
+  void _deliver(List<_Op> ops) {
+    if (_missingTarget(server, ops)) throw _reject(ops);
+    if (_historyDenied(ops)) throw _reject(ops, code: 'permission-denied');
+    _apply(server, ops);
+  }
+
   Future<void> commit(List<_Op> ops) {
-    if (ops.every((o) => o.collection == 'history')) {
-      if (historyRejected) {
-        return Future<void>.error(
-          FirebaseException(
-            plugin: 'cloud_firestore',
-            code: 'permission-denied',
-          ),
-        );
-      }
-      _apply(local, ops);
-      return Future<void>.delayed(
-        const Duration(milliseconds: 5),
-        () => _apply(server, ops),
-      );
-    }
-    batches.add([for (final o in ops) o.key]);
-    for (final o in ops.where((o) => o.update)) {
+    final data = ops.where((o) => o.collection != 'history');
+    batches.add([for (final o in data) o.key]);
+    for (final o in data.where((o) => o.update)) {
       updatedFields[o.key] = o.data!.keys.toSet();
     }
     if (!_missingTarget(local, ops)) _apply(local, ops);
@@ -190,10 +199,25 @@ class _FakeDb extends Fake implements FirebaseFirestore {
       return c.future;
     }
     // Potrditev strežnika pride PO lokalnem posnetku.
-    return Future<void>.delayed(const Duration(milliseconds: 5), () {
-      if (_missingTarget(server, ops)) throw _reject(ops);
-      _apply(server, ops);
-    });
+    return Future<void>.delayed(
+      const Duration(milliseconds: 5),
+      () => _deliver(ops),
+    );
+  }
+
+  /// Firestorova vrsta obstane: povezava je, zapisi pa ne gredo nikamor.
+  bool queueStuck = false;
+
+  /// Firestore izgubi svojo vrsto (zavrnitev po zagonu, druga prijava …).
+  void dropQueue() {
+    _pending.clear();
+    local
+      ..clear()
+      ..addAll({
+        for (final e in server.entries)
+          e.key: {for (final r in e.value.entries) r.key: _copy(r.value)},
+      });
+    _notify(local.keys);
   }
 
   /// Drug telefon (ali karkoli drugega) spremeni dokument na strežniku.
@@ -232,12 +256,12 @@ class _FakeDb extends Fake implements FirebaseFirestore {
   void reconnect() {
     online = true;
     for (final (ops, c) in _pending) {
-      if (_missingTarget(server, ops)) {
-        c.completeError(_reject(ops));
-        continue;
+      try {
+        _deliver(ops);
+        c.complete();
+      } catch (e) {
+        c.completeError(e);
       }
-      _apply(server, ops);
-      c.complete();
     }
     _pending.clear();
     local
@@ -255,6 +279,12 @@ class _FakeDb extends Fake implements FirebaseFirestore {
 
   @override
   WriteBatch batch() => _FakeBatch(this);
+
+  @override
+  Future<void> waitForPendingWrites() =>
+      queueStuck
+          ? Future.value()
+          : Future.wait([for (final (_, c) in _pending) c.future]);
 
   /// Transakcije tečejo ena za drugo (kot da bi Firestore ob sporu ponovil).
   Future<void> _txChain = Future.value();
@@ -408,7 +438,9 @@ class _FakeDoc extends Fake implements DocumentReference<Map<String, dynamic>> {
   @override
   Future<DocumentSnapshot<Map<String, dynamic>>> get([
     GetOptions? options,
-  ]) async => _snap();
+  ]) async => options?.source == Source.server
+      ? _DSnap(db._rows(db.server, col)[docId])
+      : _snap();
 
   @override
   Stream<DocumentSnapshot<Map<String, dynamic>>> snapshots({
@@ -470,6 +502,41 @@ Map<String, dynamic> _plain(Map<String, dynamic> m) => {
 };
 
 class _FakeStorage extends Fake implements FirebaseStorage {}
+
+/// Storage, pri katerem nalaganje visi, dokler ga test ne konča.
+class _UploadStorage extends Fake implements FirebaseStorage {
+  final _done = Completer<void>();
+  void finish() => _done.complete();
+
+  @override
+  Reference ref([String? path]) => _UploadRef(_done.future);
+}
+
+class _UploadRef extends Fake implements Reference {
+  _UploadRef(this.done);
+  final Future<void> done;
+
+  @override
+  UploadTask putData(Uint8List data, [SettableMetadata? metadata]) =>
+      _UploadTask(done);
+
+  @override
+  Future<String> getDownloadURL() async => 'https://podpis.example/x.png';
+}
+
+class _UploadTask extends Fake implements UploadTask {
+  _UploadTask(this.done);
+  final Future<void> done;
+
+  @override
+  Future<R> then<R>(
+    FutureOr<R> Function(TaskSnapshot) onValue, {
+    Function? onError,
+  }) =>
+      done.then((_) => onValue(_TaskSnapshot()), onError: onError);
+}
+
+class _TaskSnapshot extends Fake implements TaskSnapshot {}
 
 // ---------------------------------------------------------------------------
 
@@ -719,7 +786,7 @@ void _repositoryTests() {
         isFalse,
         reason: 'napol prazen dokument bi podrl branje baze',
       );
-      expect(db.rejected, hasLength(1));
+      expect(db.rejected, isNotEmpty);
       expect(
         repo.syncStatus.state.failed,
         1,
@@ -1003,6 +1070,445 @@ void _repositoryTests() {
 
     expect(both.toSet(), hasLength(2), reason: 'številka kosa se je podvojila');
     expect(db.server['orders']![order.id]!['lastItemIndex'], both.reduce((a, b) => a > b ? a : b));
+  });
+
+  /// Pripravljeno naročilo in dokazilo s podpisom.
+  (String, ReturnProof) signedReturn(Repository r) {
+    final order = r.state.orders.firstWhere(
+      (o) => r.state.itemsOf(o.id).every((i) => i.status == RugStatus.ready),
+    );
+    return (
+      order.id,
+      ReturnProof(
+        returnedAt: DateTime.now(),
+        userId: 'u-marko',
+        userName: 'Marko',
+        scannedItemIds: const [],
+        signatureBase64: 'UE5HREFUQQ==',
+      ),
+    );
+  }
+
+  Future<Repository> withStorage(_UploadStorage storage) async {
+    final r = Repository(FirestoreStore(firestore: db, storage: storage));
+    await r.init();
+    await _settle();
+    r.setCurrentUser('u-marko');
+    addTearDown(r.dispose);
+    return r;
+  }
+
+  test('nalaganje podpisa obstane: vračilo in vse delo za njim je v bazi',
+      () async {
+    // Vzrok izgube 25.–27. 11. 2026: zapis je čakal na podpis, vse naslednje
+    // delo pa za njim, samo v pomnilniku telefona.
+    final r = await withStorage(_UploadStorage());
+    final (orderId, proof) = signedReturn(r);
+    final rug = r.state.items.firstWhere(
+      (i) => i.orderId != orderId && i.status == RugStatus.drying,
+    );
+
+    r.completeReturn(orderId, proof);
+    r.setMeasurements(
+      rug.id,
+      widthCm: 200,
+      lengthCm: 300,
+      rugType: r.state.rugTypes.first,
+    );
+    final darja = r.createCustomer(type: CustomerType.private, name: 'Darja');
+    final order = r.createOrder(
+      customer: darja,
+      location: lj(),
+      channel: OrderChannel.dropoff,
+      handover: HandoverMode.customerCollects,
+      itemCount: 1,
+      reservedSeq: 295,
+    );
+    await _settle();
+
+    final saved = db.server['orders']![orderId]!;
+    expect(saved['status'], 'completed');
+    expect((saved['returnProof'] as Map)['signatureBase64'], 'UE5HREFUQQ==');
+    expect(db.server['items']![rug.id]!['lengthCm'], 300);
+    expect(db.server['customers']!.containsKey(darja.id), isTrue);
+    expect(db.server['orders']!.containsKey(order.id), isTrue);
+
+    // Posnetek z drugega telefona ne sme ničesar vrniti nazaj.
+    final x = r.state.items.firstWhere((i) => i.id != rug.id);
+    db.remoteWrite('items', x.id, x.toJson());
+    db._notify(['customers', 'orders', 'items', 'meta']);
+    await _settle();
+
+    expect(r.state.order(orderId)!.status, OrderStatus.completed);
+    expect(r.state.item(rug.id)!.lengthCm, 300);
+    expect(r.state.customer(darja.id)?.name, 'Darja');
+    expect(r.state.order(order.id), isNotNull);
+    expect(r.syncStatus.state.pending, 0, reason: 'podpis ni čakajoč zapis');
+  });
+
+  test('brez povezave je vračilo takoj v čakalni vrsti naprave', () async {
+    final r = await withStorage(_UploadStorage());
+    final (orderId, proof) = signedReturn(r);
+    db.goOffline();
+
+    r.completeReturn(orderId, proof);
+
+    expect(db.local['orders']![orderId]!['status'], 'completed',
+        reason: 'zaprtje aplikacije takoj po podpisu ne sme izgubiti vračila');
+    db.reconnect();
+    await _settle();
+    expect(db.server['orders']![orderId]!['status'], 'completed');
+  });
+
+  test('naložen podpis zamenja base64 z URL-jem in ne povozi ničesar drugega',
+      () async {
+    final storage = _UploadStorage();
+    final r = await withStorage(storage);
+    final (orderId, proof) = signedReturn(r);
+    r.completeReturn(orderId, proof);
+    await _settle();
+
+    // Med nalaganjem drug telefon spremeni opombo naročila.
+    db.remoteWrite('orders', orderId, {
+      ...db.server['orders']![orderId]!,
+      'notes': 'DRUGI TELEFON',
+    });
+    storage.finish();
+    await _settle();
+
+    final doc = db.server['orders']![orderId]!;
+    final saved = doc['returnProof'] as Map;
+    expect(saved['signatureUrl'], 'https://podpis.example/x.png');
+    expect(saved['signatureBase64'], isNull);
+    expect(saved['userName'], 'Marko');
+    expect(doc['notes'], 'DRUGI TELEFON');
+    expect(doc['status'], 'completed');
+    expect(r.state.order(orderId)!.returnProof!.hasSignature, isTrue);
+  });
+
+  test('zapisi izpred ponovnega zagona se štejejo med čakajoče', () async {
+    db.goOffline();
+    touch(pieces().first, 'pred zagonom');
+
+    final r = Repository(
+      FirestoreStore(firestore: db, storage: _FakeStorage()),
+      stallDelay: const Duration(milliseconds: 20),
+    );
+    addTearDown(r.dispose);
+    await r.init();
+    await Future<void>.delayed(const Duration(milliseconds: 60));
+    expect(r.syncStatus.state.stalled, 1);
+
+    db.reconnect();
+    await _settle();
+    expect(r.syncStatus.state.pending, 0);
+    expect(r.syncStatus.state.stalled, 0);
+  });
+
+  // ------------------------------------------------ kopija na telefonu
+
+  Future<Repository> phone(LocalFiles files, {String user = 'u-marko'}) async {
+    final r = Repository(
+      FirestoreStore(
+        firestore: db,
+        storage: _FakeStorage(),
+        outbox: Outbox(files),
+      ),
+      sentNoticeDuration: const Duration(milliseconds: 500),
+    );
+    await r.init();
+    await _settle();
+    r.setCurrentUser(user);
+    addTearDown(r.dispose);
+    return r;
+  }
+
+  test('sprememba je na disku pred pošiljanjem in izgine ob potrditvi',
+      () async {
+    final files = MemoryFiles();
+    final r = await phone(files);
+
+    r.updateItemNotes(pieces().first, notes: 'x');
+    expect(Outbox(files).list(), hasLength(1));
+    await _settle();
+    expect(Outbox(files).list(), isEmpty);
+  });
+
+  test('Firestore izgubi vrsto, aplikacija se zapre: delo pride v bazo',
+      () async {
+    final files = MemoryFiles();
+    final r = await phone(files);
+    final rug = r.state.items.firstWhere((i) => i.status == RugStatus.drying);
+    db.goOffline();
+    r.setMeasurements(
+      rug.id,
+      widthCm: 200,
+      lengthCm: 300,
+      rugType: r.state.rugTypes.first,
+    );
+    final miha = r.createCustomer(type: CustomerType.private, name: 'Miha');
+    final order = r.createOrder(
+      customer: miha,
+      location: lj(),
+      channel: OrderChannel.dropoff,
+      handover: HandoverMode.customerCollects,
+      itemCount: 2,
+      reservedSeq: 400,
+    );
+    db.dropQueue();
+    db.online = true;
+
+    final again = await phone(files); // nov zagon
+    expect(again.state.customer(miha.id), isNull);
+    expect(again.syncStatus.state.stored, 3);
+    await again.recoverUnsent();
+    await _settle();
+
+    expect(db.server['items']![rug.id]!['lengthCm'], 300);
+    expect(db.server['customers']![miha.id]!['name'], 'Miha');
+    expect(db.server['orders']!.containsKey(order.id), isTrue);
+    expect(db.server['items']!.containsKey('${order.id}-2'), isTrue);
+    expect(again.state.order(order.id), isNotNull);
+    expect(Outbox(files).list(), isEmpty);
+    expect(again.syncStatus.state.sent, 3, reason: 'obvestilo o uspehu');
+    expect(again.syncStatus.state.stored, 0);
+    await Future<void>.delayed(const Duration(milliseconds: 600));
+    expect(again.syncStatus.state.sent, 0, reason: 'obvestilo samo izgine');
+  });
+
+  test('ista sprememba se ne zapiše dvakrat in ne povozi novejše', () async {
+    final files = MemoryFiles();
+    final r = await phone(files);
+    final id = pieces().first;
+    db.goOffline();
+    r.updateItemNotes(id, notes: 'moje');
+
+    // Firestorova vrsta obstane, kopijo pošlje nov zagon.
+    db
+      ..online = true
+      ..queueStuck = true;
+    final again = await phone(files);
+    await again.recoverUnsent();
+    expect(db.server['items']![id]!['notes'], 'moje');
+
+    // Nekdo opombo popravi, NATO se stara vrsta vendarle sprosti.
+    db.remoteWrite('items', id, {
+      ...db.server['items']![id]!,
+      'notes': 'novejše',
+    });
+    db.reconnect();
+    await _settle();
+
+    expect(db.server['items']![id]!['notes'], 'novejše');
+    expect(r.syncStatus.state.failed, 0, reason: 'sprememba JE v bazi');
+  });
+
+  test('zadržana sprememba ne povozi tega, kar je medtem spremenil drug',
+      () async {
+    final files = MemoryFiles();
+    final r = await phone(files);
+    final id = pieces().first;
+    db.goOffline();
+    r.updateItemNotes(id, notes: 'moje', condition: 'madež');
+    db.dropQueue();
+    db.remoteWrite('items', id, {
+      ...db.server['items']![id]!,
+      'notes': 'DRUGI TELEFON',
+    });
+    db.online = true;
+
+    final again = await phone(files);
+    await again.recoverUnsent();
+    await _settle();
+
+    expect(db.server['items']![id]!['notes'], 'DRUGI TELEFON');
+    expect(db.server['items']![id]!['condition'], 'madež');
+    expect(again.syncStatus.state.conflicts, 1);
+    expect(again.unsent.single.writes.single.after!['notes'], 'moje',
+        reason: 'izgubiti se ne sme niti to, česar ne pošljemo');
+    again.dismissUnsent(again.unsent.single.id);
+    expect(again.syncStatus.state.conflicts, 0);
+  });
+
+  test('nova stranka z zasedenim ID-jem naročila ne povozi naročila',
+      () async {
+    final files = MemoryFiles();
+    final r = await phone(files);
+    db.goOffline();
+    final o = r.createOrder(
+      customer: r.state.customers.first,
+      location: lj(),
+      channel: OrderChannel.dropoff,
+      handover: HandoverMode.customerCollects,
+      itemCount: 1,
+      reservedSeq: 295,
+    );
+    db.dropQueue();
+    db.remoteWrite('orders', o.id, {
+      ...o.toJson(),
+      'customerName': 'Miran Kepič',
+    });
+    db.online = true;
+
+    final again = await phone(files);
+    await again.recoverUnsent();
+    await _settle();
+
+    expect(db.server['orders']![o.id]!['customerName'], 'Miran Kepič');
+    expect(again.syncStatus.state.conflicts, 1);
+  });
+
+  test('brez povezave ostane na telefonu; spremembe drugega uporabnika počakajo',
+      () async {
+    final files = MemoryFiles();
+    final r = await phone(files);
+    db.goOffline();
+    r.updateItemNotes(pieces().first, notes: 'moje');
+    db.dropQueue();
+
+    final again = await phone(files);
+    await again.recoverUnsent();
+    expect(Outbox(files).list(), hasLength(1));
+
+    db.online = true;
+    final other = await phone(files, user: 'u-nal');
+    await other.recoverUnsent();
+    expect(Outbox(files).list(), hasLength(1));
+  });
+
+  test('vrnitev povezave: pošiljam → uspelo', () async {
+    final files = MemoryFiles();
+    final r = Repository(
+      FirestoreStore(
+        firestore: db,
+        storage: _FakeStorage(),
+        outbox: Outbox(files),
+      ),
+      offlineDelay: const Duration(milliseconds: 10),
+    );
+    addTearDown(r.dispose);
+    await r.init();
+    await _settle();
+    r.setCurrentUser('u-marko');
+    final seen = <int>[];
+    r.syncStatus.addListener((s) => seen.add(s.syncing));
+    db.goOffline();
+    await Future<void>.delayed(const Duration(milliseconds: 40));
+    r
+      ..updateItemNotes(pieces()[0], notes: 'a')
+      ..updateItemNotes(pieces()[1], notes: 'b');
+    expect(r.syncStatus.state.pending, 2);
+    db.online = true;
+    db._notify(['meta']); // povezava je, zapisi še potujejo
+    await Future<void>.delayed(const Duration(milliseconds: 5));
+    expect(r.syncStatus.state.syncing, 2);
+    db.reconnect();
+    await _settle();
+    expect(seen, contains(2));
+    expect(r.syncStatus.state.syncing, 0);
+    expect(r.syncStatus.state.sent, 2);
+  });
+
+  test('telefon ne more pisati: delo gre v bazo, opozorilo pa se pokaže',
+      () async {
+    final r = await phone(UnavailableFiles());
+    expect(r.syncStatus.state.storageFailing, isTrue,
+        reason: 'pokaže se že ob zagonu, pred prvim delom');
+    final id = pieces().first;
+
+    r.updateItemNotes(id, notes: 'x');
+    await _settle();
+
+    expect(db.server['items']![id]!['notes'], 'x');
+    expect(r.syncStatus.state.storageFailing, isTrue);
+    expect(r.syncStatus.state.checked, isTrue);
+  });
+
+  // ---------------------------------------------- naročila brez povezave
+
+  OrderDraft draft(Repository r, String id, {int? seq}) => OrderDraft(
+        id: id,
+        at: DateTime(2026, 12, 1, 8, id.codeUnitAt(0)),
+        customer: r.state.customers.first,
+        location: lj(),
+        channel: OrderChannel.dropoff,
+        handover: HandoverMode.customerCollects,
+        itemCount: 2,
+        notes: id,
+        seq: seq,
+      );
+
+  test('naročila brez povezave dobijo številke po vrsti, ko se vrne', () async {
+    final files = MemoryFiles();
+    final r = await phone(files);
+    final d = OrderDraftsNotifier(files, () => r);
+    addTearDown(d.dispose);
+    db.goOffline();
+    d
+      ..add(draft(r, 'a'))
+      ..add(draft(r, 'b'));
+    await d.process();
+    expect(d.state.every((x) => !x.isDone), isTrue);
+
+    // Aplikacija se zapre in znova odpre.
+    final d2 = OrderDraftsNotifier(files, () => r);
+    addTearDown(d2.dispose);
+    expect(d2.state, hasLength(2));
+    db.reconnect();
+    await _settle();
+    await d2.process();
+    await _settle();
+
+    expect([for (final x in d2.state) x.orderId], ['LJ-007', 'LJ-008']);
+    expect(db.server['orders']!['LJ-007']!['notes'], 'a');
+    expect(db.server['orders']!['LJ-008']!['notes'], 'b');
+    d2.remove('a');
+    expect(files.readAll('drafts').keys, ['b']);
+  });
+
+  test('zaprtje med dodelitvijo in shranjevanjem ne ustvari dveh naročil',
+      () async {
+    final files = MemoryFiles();
+    final r = await phone(files);
+    final seq = await r.reserveOrderSeq(lj());
+    final first = OrderDraftsNotifier(files, () => r);
+    addTearDown(first.dispose);
+    first.add(draft(r, 'a', seq: seq)); // številka je že zapisana
+    await first.process();
+    await _settle();
+    // Kot da "ustvarjeno" ni bilo zapisano.
+    files.write('drafts', 'a', draft(r, 'a', seq: seq).toJson());
+
+    final again = OrderDraftsNotifier(files, () => r);
+    addTearDown(again.dispose);
+    await again.process();
+    await _settle();
+
+    final mine = r.state.orders.where((o) => o.notes == 'a');
+    expect(mine.map((o) => o.id), [buildOrderId(lj(), seq)]);
+  });
+
+  // --------------------------------------------------------- številke
+
+  test('števec, ki zaostaja, ne zapolni vrzeli izbrisanih naročil', () async {
+    final order = repo.createOrder(
+      customer: repo.state.customers.first,
+      location: lj(),
+      channel: OrderChannel.dropoff,
+      handover: HandoverMode.customerCollects,
+      itemCount: 1,
+      reservedSeq: 50,
+    );
+    await _settle();
+    db.server['meta']!['counters']!['nextOrderSeqLjubljana'] = 1;
+    final others = {for (final o in repo.state.orders) o.id};
+    repo.deleteOrder('LJ-003');
+    await _settle();
+
+    expect(await repo.reserveOrderSeq(lj()), 51);
+    expect({for (final o in repo.state.orders) o.id},
+        others.difference({'LJ-003'}));
+    expect(repo.state.order(order.id), isNotNull);
   });
 }
 

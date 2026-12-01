@@ -59,7 +59,19 @@ service cloud.firestore {
     match /items/{id}     { allow read, write: if signedIn(); }
     match /rugTypes/{id}  { allow read, write: if signedIn(); }
     match /extraTemplates/{id} { allow read, write: if signedIn(); }
-    match /meta/{id}      { allow read, write: if signedIn(); }
+    // Števci naročil smejo samo naraščati: številka izbrisanega naročila se ne
+    // sme dodeliti drugi stranki, tudi če bi jo hotela stara različica.
+    match /meta/{id} {
+      function grows(field) {
+        return request.resource.data.get(field, 0) >= resource.data.get(field, 0);
+      }
+      allow read, create: if signedIn();
+      allow update: if signedIn()
+        && grows('nextOrderSeqLjubljana')
+        && grows('nextOrderSeqMaribor')
+        && grows('nextOrderSeqCelje')
+        && grows('nextOrderSeqDolenjska');
+    }
 
     // Zgodovina sprememb (kos/naročilo/stranka: kdo, kdaj, kaj je bilo prej,
     // ves dokument po spremembi). SAMO DODAJANJE: nihče je ne more spremeniti

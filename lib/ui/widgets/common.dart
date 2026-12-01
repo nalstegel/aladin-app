@@ -718,12 +718,12 @@ class SearchField extends StatelessWidget {
     super.key,
     required this.hint,
     required this.onChanged,
-    this.controller,
+    required this.controller,
   });
 
   final String hint;
   final ValueChanged<String> onChanged;
-  final TextEditingController? controller;
+  final TextEditingController controller;
 
   @override
   Widget build(BuildContext context) {
@@ -733,11 +733,36 @@ class SearchField extends StatelessWidget {
       decoration: InputDecoration(
         hintText: hint,
         prefixIcon: const Icon(Icons.search, size: 20),
+        suffixIcon: ClearTextButton(controller, onChanged: onChanged),
         hintStyle: const TextStyle(color: AppColors.textMuted, fontSize: 14),
         contentPadding: const EdgeInsets.symmetric(vertical: 12),
       ),
     );
   }
+}
+
+/// X na desni strani iskanja; viden samo, ko je kaj vpisano.
+class ClearTextButton extends StatelessWidget {
+  const ClearTextButton(this.controller, {super.key, required this.onChanged});
+
+  final TextEditingController controller;
+  final ValueChanged<String> onChanged;
+
+  @override
+  Widget build(BuildContext context) => ValueListenableBuilder(
+        valueListenable: controller,
+        builder: (_, value, _) => value.text.isEmpty
+            ? const SizedBox.shrink()
+            : IconButton(
+                tooltip: 'Počisti',
+                icon: const Icon(Icons.close, size: 20),
+                onPressed: () {
+                  controller.clear();
+                  // `clear()` sam ne sproži onChanged.
+                  onChanged('');
+                },
+              ),
+      );
 }
 
 /// Majhen podnapis nad seznamom, ki pove, kaj števec šteje: "46 naročil" ali

@@ -4,6 +4,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../core/address.dart';
 import '../../core/format.dart';
 import '../../core/theme.dart';
+import '../../data/order_drafts.dart';
 import '../../data/providers.dart';
 import '../../models/customer.dart';
 import '../../models/enums.dart';
@@ -130,7 +131,7 @@ class _NewOrderScreenState extends ConsumerState<NewOrderScreen> {
             // Brez kljukice — sicer oznaka nima prostora in se prelomi.
             showSelectedIcon: false,
             selected: {_location},
-            onSelectionChanged: (s) => setState(() => _location = s.first),
+            onSelectionChanged: (s) => _onLocation(s.first),
           ),
           const SectionHeader('Način'),
           SegmentedButton<OrderChannel>(
@@ -273,6 +274,10 @@ class _NewOrderScreenState extends ConsumerState<NewOrderScreen> {
                 ? 'Išči podjetje …'
                 : 'Išči po imenu ali telefonu …',
             prefixIcon: const Icon(Icons.search),
+            suffixIcon: ClearTextButton(
+              _search,
+              onChanged: (_) => setState(() {}),
+            ),
           ),
         ),
         const SizedBox(height: 8),
@@ -462,8 +467,8 @@ class _NewOrderScreenState extends ConsumerState<NewOrderScreen> {
       _newPhone.clear();
       _newEmail.clear();
       _newAddress.clear();
-      _newPostal.text = '1000';
-      _newCity.text = 'Ljubljana';
+      _newPostal.text = defaultAddressFor(_location).postal;
+      _newCity.text = defaultAddressFor(_location).city;
       _newTaxId.clear();
       _newContact.clear();
     });
@@ -635,6 +640,16 @@ class _NewOrderScreenState extends ConsumerState<NewOrderScreen> {
       : DateTime(_pickupDate.year, _pickupDate.month, _pickupDate.day,
           _pickupEnd!.hour, _pickupEnd!.minute);
 
+  /// Pošta in kraj sledita območju, dokler ju kdo ne vpiše ročno.
+  void _onLocation(OrderLocation location) {
+    final follow = isDefaultAddress(_newPostal.text, _newCity.text);
+    setState(() => _location = location);
+    if (!follow) return;
+    final d = defaultAddressFor(location);
+    _newPostal.text = d.postal;
+    _newCity.text = d.city;
+  }
+
   /// Med čakanjem na strežnik (številka naročila) drugi dotik ne sme ustvariti
   /// še enega naročila.
   bool _submitting = false;
@@ -643,12 +658,37 @@ class _NewOrderScreenState extends ConsumerState<NewOrderScreen> {
     if (_submitting) return;
     final repo = ref.read(repositoryProvider.notifier);
 
-    // Številko dodeli strežnik, da je ne more dobiti še en telefon.
     setState(() => _submitting = true);
-    final seq = await reserveOrderSeqOrExplain(context, repo, _location);
+    final seq = await tryReserveOrderSeq(ref, _location);
     if (!mounted) return;
     setState(() => _submitting = false);
-    if (seq == null) return;
+
+    if (seq == null) {
+      final saved = saveOrderDraft(
+        context,
+        ref,
+        OrderDraft(
+          id: OrderDraftsNotifier.newId(),
+          at: DateTime.now(),
+          customer: _customer!,
+          location: _location,
+          channel: _channel,
+          handover: _handover,
+          itemCount: _itemCount,
+          pickupAt: _channel == OrderChannel.dropoff ? null : _pickupAt,
+          pickupWindowEnd:
+              _channel == OrderChannel.dropoff ? null : _pickupWindowEnd,
+          deliveryAt: _handover == HandoverMode.weDeliver ? _deliveryAt : null,
+          deliveryWindowEnd:
+              _handover == HandoverMode.weDeliver ? _deliveryWindowEnd : null,
+          dueAt: _dueAt,
+          deliveryFee: _channel == OrderChannel.dropoff ? 0 : _deliveryFee,
+          notes: _notes.text,
+        ),
+      );
+      if (saved) Navigator.pop(context);
+      return;
+    }
 
     final order = repo.createOrder(
       customer: _customer!,

@@ -1,12 +1,16 @@
+import 'dart:io';
+
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:firebase_core/firebase_core.dart';
 import 'package:firebase_messaging/firebase_messaging.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:path_provider/path_provider.dart';
 
 import 'core/theme.dart';
 import 'data/auth.dart';
+import 'data/local_files.dart';
 import 'data/providers.dart';
 import 'data/push.dart';
 import 'firebase_options.dart';
@@ -22,7 +26,18 @@ void main() async {
   WidgetsFlutterBinding.ensureInitialized();
   await Firebase.initializeApp(options: DefaultFirebaseOptions.currentPlatform);
   FirebaseMessaging.onBackgroundMessage(_onBackgroundMessage);
-  runApp(const ProviderScope(child: AladinApp()));
+  // Mapa, ki preživi zaprtje in nadgradnjo aplikacije (ni predpomnilnik).
+  LocalFiles files;
+  try {
+    final support = await getApplicationSupportDirectory();
+    files = DiskFiles(Directory('${support.path}/aladin'));
+  } catch (_) {
+    files = UnavailableFiles();
+  }
+  runApp(ProviderScope(
+    overrides: [localFilesProvider.overrideWithValue(files)],
+    child: const AladinApp(),
+  ));
 }
 
 class AladinApp extends StatelessWidget {

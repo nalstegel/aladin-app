@@ -3,6 +3,8 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../core/format.dart';
 import '../../core/theme.dart';
+import '../../data/json_diff.dart';
+import '../../data/outbox.dart';
 import '../../data/providers.dart';
 import '../widgets/common.dart';
 
@@ -56,6 +58,7 @@ class BackupScreen extends ConsumerWidget {
               ],
             ),
           ),
+          ..._unsent(ref),
           const SectionHeader('Kaj je shranjeno'),
           AppCard(
             child: Column(
@@ -109,6 +112,50 @@ class BackupScreen extends ConsumerWidget {
     );
   }
 
+  /// Kar je še samo na tem telefonu.
+  List<Widget> _unsent(WidgetRef ref) {
+    ref.watch(syncStatusProvider);
+    final repo = ref.read(repositoryProvider.notifier);
+    final list = repo.unsent;
+    if (list.isEmpty) return const [];
+    return [
+      const SectionHeader('Samo na tem telefonu'),
+      AppCard(
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            for (final e in list) ...[
+              Text(
+                '${Fmt.dateTime(e.at)} · ${e.userName}',
+                style: const TextStyle(
+                  fontSize: 14,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+              for (final w in e.writes) Text(describeUnsent(w)),
+              Text(
+                e.conflict
+                    ? 'Ni poslano: v bazi so medtem drugačni podatki. Preverite '
+                        'in po potrebi vnesite ročno.'
+                    : 'Čaka na pošiljanje.',
+                style: const TextStyle(
+                  fontSize: 12,
+                  color: AppColors.textMuted,
+                ),
+              ),
+              if (e.conflict)
+                TextButton(
+                  onPressed: () => repo.dismissUnsent(e.id),
+                  child: const Text('Pregledano, odstrani'),
+                ),
+              const SizedBox(height: 10),
+            ],
+          ],
+        ),
+      ),
+    ];
+  }
+
   DateTime _lastChange(WidgetRef ref) {
     final state = ref.read(repositoryProvider);
     var latest = DateTime.fromMillisecondsSinceEpoch(0);
@@ -146,4 +193,19 @@ class _Point extends StatelessWidget {
       ],
     );
   }
+}
+
+/// Spremembo, ki ni šla v bazo, opiše tako, da jo je mogoče vnesti ročno.
+String describeUnsent(OutboxWrite w) {
+  final doc = w.after ?? w.before ?? const {};
+  final name = doc['customerName'] ?? doc['name'] ?? '';
+  final id = w.collection == 'customers' ? '' : w.id;
+  final what = [id, '$name'].where((e) => e.isNotEmpty).join(' · ');
+  if (w.before == null) return '$what — novo';
+  if (w.after == null) return '$what — izbrisano';
+  final changes = [
+    for (final e in diffJson(w.before!, w.after!).changed.entries)
+      if (e.value is! List && e.value is! Map) '${e.key}: ${e.value ?? '—'}',
+  ];
+  return '$what — ${changes.isEmpty ? 'spremenjeno' : changes.join(', ')}';
 }

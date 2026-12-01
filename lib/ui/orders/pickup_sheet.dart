@@ -8,6 +8,7 @@ import '../../models/enums.dart';
 import '../../models/order.dart';
 import '../../models/rug_item.dart';
 import '../widgets/common.dart';
+import '../widgets/form_memory.dart';
 import '../widgets/extra_choice.dart';
 import 'labels_screen.dart';
 
@@ -37,7 +38,7 @@ class PickupSheet extends ConsumerStatefulWidget {
   ConsumerState<PickupSheet> createState() => _PickupSheetState();
 }
 
-class _PickupSheetState extends ConsumerState<PickupSheet> {
+class _PickupSheetState extends ConsumerState<PickupSheet> with FormMemory {
   /// Izbrana doplačila na naročilu (ime → predloga).
   final _orderSel = <String>{};
 
@@ -61,6 +62,34 @@ class _PickupSheetState extends ConsumerState<PickupSheet> {
         _itemSel[i.id] = {for (final e in i.extras) e.name: e.value};
       }
     }
+    restoreForm();
+  }
+
+  @override
+  String get formKey => 'prevzem-${widget.orderId}';
+
+  @override
+  String get formVersion => [
+        for (final i in ref.read(repositoryProvider).itemsOf(widget.orderId))
+          '${i.id}:${i.status.name}',
+      ].join('|');
+
+  @override
+  Map<String, dynamic> formToJson() => {
+        'order': _orderSel.toList(),
+        'items': _itemSel,
+      };
+
+  @override
+  void formFromJson(Map<String, dynamic> j) {
+    _orderSel
+      ..clear()
+      ..addAll((j['order'] as List).cast<String>());
+    _itemSel.clear();
+    (j['items'] as Map).forEach((id, extras) {
+      _itemSel[id as String] = (extras as Map)
+          .map((k, v) => MapEntry(k as String, (v as num).toDouble()));
+    });
   }
 
   Future<void> _toggleItemExtra(RugItem item, ExtraTemplate t) async {
@@ -157,6 +186,7 @@ class _PickupSheetState extends ConsumerState<PickupSheet> {
                   shrinkWrap: true,
                   padding: const EdgeInsets.fromLTRB(20, 14, 20, 8),
                   children: [
+                    if (formRestored) const RestoredNote(),
                     Text(
                       order.channel == OrderChannel.dropoff
                           ? 'Prevzeto v delavnico · ${order.number}'

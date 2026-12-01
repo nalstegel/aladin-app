@@ -45,6 +45,62 @@ void main() {
     expect(find.byKey(const ValueKey('sync-failed')), findsNothing);
   });
 
+  testWidgets('sinhronizacija: pošiljam, uspelo, ni uspelo', (tester) async {
+    final n = await _pump(tester, const SyncStatus(syncing: 3, pending: 3));
+    expect(find.text('Sinhronizacija …'), findsOneWidget);
+    expect(find.textContaining('s telefona: 3'), findsOneWidget);
+
+    n.update((_) => const SyncStatus(sent: 3));
+    await tester.pump();
+    expect(find.text('Sinhronizacija uspela'), findsOneWidget);
+    expect(find.text('Sinhronizacija …'), findsNothing);
+
+    n.update((_) => const SyncStatus(conflicts: 2));
+    await tester.pump();
+    expect(find.text('Sinhronizacija ni uspela: 2'), findsOneWidget);
+    expect(find.text('Preglej'), findsOneWidget);
+
+    n.update((_) => const SyncStatus());
+    await tester.pump();
+    expect(find.textContaining('Sinhronizacija'), findsNothing);
+  });
+
+  testWidgets('stalna oznaka pove, ali je vse v bazi', (tester) async {
+    final n = await _pump(tester, const SyncStatus());
+    expect(find.text('Preverjam …'), findsOneWidget);
+
+    n.update((_) => const SyncStatus(checked: true));
+    await tester.pump();
+    expect(find.text('Vse s tega telefona je v bazi'), findsOneWidget);
+
+    for (final s in const [
+      SyncStatus(checked: true, pending: 2),
+      SyncStatus(checked: true, stored: 1),
+      SyncStatus(checked: true, offline: true),
+      SyncStatus(checked: true, failed: 1),
+      SyncStatus(checked: true, conflicts: 1),
+      SyncStatus(checked: true, stalled: 1),
+    ]) {
+      n.update((_) => s);
+      await tester.pump();
+      expect(find.text('Vse s tega telefona je v bazi'), findsNothing);
+    }
+  });
+
+  testWidgets('poln telefon pokaže opozorilo', (tester) async {
+    await _pump(tester, const SyncStatus(storageFailing: true));
+    expect(find.text('Na telefon ni mogoče shraniti kopije'), findsOneWidget);
+  });
+
+  testWidgets('obstal zapis se pokaže, čeprav je telefon povezan',
+      (tester) async {
+    await _pump(tester, const SyncStatus(pending: 2, stalled: 1));
+
+    expect(find.text('Spremembe še niso v bazi'), findsOneWidget);
+    expect(find.textContaining('V čakalni vrsti: 2'), findsOneWidget);
+    expect(find.text('Brez povezave'), findsNothing);
+  });
+
   testWidgets('zavrnjen zapis ostane, dokler ga ne potrdimo', (tester) async {
     final notifier = await _pump(tester, const SyncStatus(failed: 1));
 

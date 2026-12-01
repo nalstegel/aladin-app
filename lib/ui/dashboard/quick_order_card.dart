@@ -4,13 +4,16 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../core/address.dart';
 import '../../core/format.dart';
 import '../../core/theme.dart';
+import '../../data/order_drafts.dart';
 import '../../data/providers.dart';
 import '../../models/customer.dart';
 import '../../models/enums.dart';
+import '../../models/order.dart';
 import '../orders/new_order_screen.dart';
 import '../orders/number_reservation.dart';
 import '../orders/pickup_sheet.dart';
 import '../widgets/common.dart';
+import '../widgets/form_memory.dart';
 import '../widgets/delivery_fee_stepper.dart';
 import '../widgets/pickup_window_picker.dart';
 
@@ -27,7 +30,8 @@ class QuickOrderCard extends ConsumerStatefulWidget {
   ConsumerState<QuickOrderCard> createState() => _QuickOrderCardState();
 }
 
-class _QuickOrderCardState extends ConsumerState<QuickOrderCard> {
+class _QuickOrderCardState extends ConsumerState<QuickOrderCard>
+    with FormMemory {
   final _phone = TextEditingController();
   final _name = TextEditingController();
   final _street = TextEditingController();
@@ -51,6 +55,74 @@ class _QuickOrderCardState extends ConsumerState<QuickOrderCard> {
     super.initState();
     _postal.addListener(_onPostalChanged);
     _city.addListener(_onCityChanged);
+    restoreForm();
+    // Ta polja nimajo svojega setState.
+    for (final c in [_street, _postal, _city]) {
+      c.addListener(rememberForm);
+    }
+  }
+
+  @override
+  String get formKey => 'hiter-vnos';
+
+  @override
+  bool get keepFormOnClose => true;
+
+  @override
+  Map<String, dynamic>? formToJson() {
+    if (_customer == null &&
+        [_phone, _name, _street].every((c) => c.text.trim().isEmpty)) {
+      return null;
+    }
+    return {
+      'phone': _phone.text,
+      'name': _name.text,
+      'street': _street.text,
+      'postal': _postal.text,
+      'city': _city.text,
+      'customer': _customer?.toJson(),
+      'forceNew': _forceNewCustomer,
+      'channel': _channel.name,
+      'location': _location.name,
+      'itemCount': _itemCount,
+      'deliveryFee': _deliveryFee,
+      'pickupDate': _pickupDate.toIso8601String(),
+      'start': _minutes(_pickupStart),
+      'end': _minutes(_pickupEnd),
+    };
+  }
+
+  static int? _minutes(TimeOfDay? t) =>
+      t == null ? null : t.hour * 60 + t.minute;
+
+  static TimeOfDay? _time(Object? minutes) => minutes == null
+      ? null
+      : TimeOfDay(hour: (minutes as int) ~/ 60, minute: minutes % 60);
+
+  @override
+  void formFromJson(Map<String, dynamic> j) {
+    _linkingAddress = true;
+    _phone.text = j['phone'] as String;
+    _name.text = j['name'] as String;
+    _street.text = j['street'] as String;
+    _postal.text = j['postal'] as String;
+    _city.text = j['city'] as String;
+    _linkingAddress = false;
+    _customer = j['customer'] == null
+        ? null
+        : Customer.fromJson(j['customer'] as Map<String, dynamic>);
+    _forceNewCustomer = j['forceNew'] as bool;
+    _channel = OrderChannel.values.byName(j['channel'] as String);
+    _location = OrderLocation.values.byName(j['location'] as String);
+    _itemCount = j['itemCount'] as int;
+    _deliveryFee = (j['deliveryFee'] as num).toDouble();
+    final date = DateTime.parse(j['pickupDate'] as String);
+    final now = DateTime.now();
+    _pickupDate = date.isBefore(DateTime(now.year, now.month, now.day))
+        ? now
+        : date;
+    _pickupStart = _time(j['start']);
+    _pickupEnd = _time(j['end']);
   }
 
   bool _linkingAddress = false;
@@ -99,6 +171,11 @@ class _QuickOrderCardState extends ConsumerState<QuickOrderCard> {
       ),
       child: Column(
         children: [
+          if (formRestored)
+            const Padding(
+              padding: EdgeInsets.fromLTRB(14, 12, 14, 0),
+              child: RestoredNote(),
+            ),
           const Padding(
             padding: EdgeInsets.symmetric(horizontal: 14, vertical: 12),
             child: Row(
@@ -174,7 +251,7 @@ class _QuickOrderCardState extends ConsumerState<QuickOrderCard> {
           // Brez kljukice — sicer oznaka nima prostora in se prelomi.
           showSelectedIcon: false,
           selected: {_location},
-          onSelectionChanged: (s) => setState(() => _location = s.first),
+          onSelectionChanged: (s) => _onLocation(s.first),
         ),
         if (_channel == OrderChannel.delivery && _isNewCustomer) ...[
           const SizedBox(height: 12),
@@ -366,6 +443,16 @@ class _QuickOrderCardState extends ConsumerState<QuickOrderCard> {
     );
   }
 
+  /// Pošta in kraj sledita območju, dokler ju kdo ne vpiše ročno.
+  void _onLocation(OrderLocation location) {
+    final follow = isDefaultAddress(_postal.text, _city.text);
+    setState(() => _location = location);
+    if (!follow) return;
+    final d = defaultAddressFor(location);
+    _postal.text = d.postal;
+    _city.text = d.city;
+  }
+
   /// Med čakanjem na strežnik (številka naročila) drugi dotik ne sme ustvariti
   /// še enega naročila.
   bool _submitting = false;
@@ -374,13 +461,10 @@ class _QuickOrderCardState extends ConsumerState<QuickOrderCard> {
     if (_submitting) return;
     final repo = ref.read(repositoryProvider.notifier);
 
-    // Številko dodeli strežnik PRED vsem ostalim: če povezave ni, ne nastane
-    // niti nova stranka brez naročila.
     setState(() => _submitting = true);
-    final seq = await reserveOrderSeqOrExplain(context, repo, _location);
+    final seq = await tryReserveOrderSeq(ref, _location);
     if (!mounted) return;
     setState(() => _submitting = false);
-    if (seq == null) return;
 
     final handover = _channel == OrderChannel.dropoff
         ? HandoverMode.customerCollects
@@ -396,6 +480,9 @@ class _QuickOrderCardState extends ConsumerState<QuickOrderCard> {
           postalCode: _channel == OrderChannel.delivery ? _postal.text : '',
         );
 
+    // Zapomni si ustvarjeno stranko: ponovni poskus je ne sme podvojiti.
+    setState(() => _customer = customer);
+
     final pickupAt = _channel == OrderChannel.delivery && _pickupStart != null
         ? DateTime(_pickupDate.year, _pickupDate.month, _pickupDate.day,
             _pickupStart!.hour, _pickupStart!.minute)
@@ -406,25 +493,53 @@ class _QuickOrderCardState extends ConsumerState<QuickOrderCard> {
                 _pickupEnd!.hour, _pickupEnd!.minute)
             : null;
 
-    final order = repo.createOrder(
-      customer: customer,
-      location: _location,
-      channel: _channel,
-      handover: handover,
-      itemCount: _itemCount,
-      pickupAt: pickupAt,
-      pickupWindowEnd: pickupWindowEnd,
-      dueAt: DateTime.now().add(const Duration(days: 7)),
-      deliveryFee: _channel == OrderChannel.delivery ? _deliveryFee : 0,
-      reservedSeq: seq,
-    );
+    final dueAt = DateTime.now().add(const Duration(days: 7));
+    final deliveryFee = _channel == OrderChannel.delivery ? _deliveryFee : 0.0;
+
+    WorkOrder? order;
+    if (seq == null) {
+      // Brez povezave: stranka je že v vrsti za pošiljanje, naročilo počaka
+      // na številko.
+      final saved = saveOrderDraft(
+        context,
+        ref,
+        OrderDraft(
+          id: OrderDraftsNotifier.newId(),
+          at: DateTime.now(),
+          customer: customer,
+          location: _location,
+          channel: _channel,
+          handover: handover,
+          itemCount: _itemCount,
+          pickupAt: pickupAt,
+          pickupWindowEnd: pickupWindowEnd,
+          dueAt: dueAt,
+          deliveryFee: deliveryFee,
+        ),
+      );
+      if (!saved) return;
+    } else {
+      order = repo.createOrder(
+        customer: customer,
+        location: _location,
+        channel: _channel,
+        handover: handover,
+        itemCount: _itemCount,
+        pickupAt: pickupAt,
+        pickupWindowEnd: pickupWindowEnd,
+        dueAt: dueAt,
+        deliveryFee: deliveryFee,
+        reservedSeq: seq,
+      );
+    }
 
     setState(() {
+      formRestored = false;
       _phone.clear();
       _name.clear();
       _street.clear();
-      _postal.text = '1000';
-      _city.text = 'Ljubljana';
+      _postal.text = defaultAddressFor(_location).postal;
+      _city.text = defaultAddressFor(_location).city;
       _customer = null;
       _forceNewCustomer = false;
       _channel = OrderChannel.dropoff;
@@ -435,6 +550,6 @@ class _QuickOrderCardState extends ConsumerState<QuickOrderCard> {
     });
 
     // Pripeljano: najprej hiter korak prevzema, nato etikete (V8 §2).
-    continueAfterOrderCreated(context, order);
+    if (order != null) continueAfterOrderCreated(context, order);
   }
 }

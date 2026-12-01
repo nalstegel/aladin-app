@@ -119,24 +119,37 @@ Non-obvious things in the live-sync path (`FirestoreStore.watch()` /
   (identity diff, so every mutation must keep untouched entities as the same
   instance). The store must never keep its own "last saved" memory: it drifts from
   the phone's real state after every snapshot, and the next save then rewrote the
-  whole collection with that phone's possibly stale copies — wiping other phones'
-  work (the 2026-11-27 data-loss incident, plan.md §4.20). Covered by
-  `test/firestore_store_test.dart`.
+  whole collection with that phone's possibly stale copies — able to wipe other
+  phones' work. Covered by `test/firestore_store_test.dart`.
+- **No `await` before the first `commit()` in `FirestoreStore.save`.** It used to wait
+  for the signature upload first; when that hung, nothing reached even Firestore's own
+  queue, the phone showed the work from memory only, and the next snapshot erased it
+  and reissued the order number (the most likely cause of the 25–27 Nov 2026 loss,
+  plan.md §4.20). The signature is saved inline with the return and moved to Storage
+  afterwards (`_moveSignature`).
 - `FirestoreStore.save` writes a new document whole but an existing one only as an
   `update` of the changed fields (`changedFields`) — never `set`/`merge` for existing
   docs: a doc deleted by another phone must fail the write, not come back half-empty.
-- Failed/pending saves and lost connection are surfaced by `SyncStatus` →
+- Failed, pending and stalled (20 s unconfirmed) saves and lost connection are surfaced by `SyncStatus` →
   `SyncBanner` (above the bottom bar). Don't swallow a `save()` error again.
+- **Every save is copied to disk first** (`Outbox`, synchronous, no `await`) and removed
+  on server ack; `recoverUnsent` resends leftovers. Its `history` entry must stay in the
+  SAME batch as the data: history is create-only, so that is what makes a resend apply
+  at most once. A resend never overwrites a newer value — it becomes a conflict shown in
+  Več → Varnostne kopije. Offline orders wait in `OrderDraftsNotifier` for a number.
+- Forms that hold work use `FormMemory` (`ui/widgets/form_memory.dart`): change fields
+  through `setState`, give it a `formVersion` that changes when the record does.
 - Every changed doc is also appended to the Firestore `history` collection
   (append-only, full snapshot + before values + user; `functions/restore-history.js`
   can roll back to a time). Every new `RugItem.history` event carries the full rug
   data (`StatusEvent.data`, stamped centrally in `Repository._commit`). The `history`
   list is written with `arrayUnion`, never replaced.
 - **Order numbers and new rug numbers come from the server**, never from a phone's own
-  counter: UI calls `reserveOrderSeqOrExplain` / `reserveItemIndexOrExplain`
+  counter: UI calls `tryReserveOrderSeq` / `reserveItemIndexOrExplain`
   (`ui/orders/number_reservation.dart`) and passes the result to
   `createOrder(reservedSeq:)` / `addItemToOrder(index:)`. It is a Firestore transaction
-  that also checks the id is free, so it fails offline on purpose. The counters doc is
+  that also checks the id is free, so it fails offline on purpose (a new order then
+  becomes a draft). Numbers only grow: gaps of deleted orders are never refilled. The counters doc is
   written only by that transaction (and the first-run seed) — never by `save()`.
 - **Edit screens must pass `base:`** to `updateOrder` / `updateCustomer` (the object
   they opened with) so only the user's own changes are merged onto the latest record —

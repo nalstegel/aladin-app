@@ -11,6 +11,7 @@ import '../notifications/notifications_screen.dart';
 import '../orders/ready_lists.dart';
 import '../orders/return_flow_screen.dart';
 import '../widgets/common.dart';
+import 'order_drafts_card.dart';
 import 'quick_order_card.dart';
 
 /// Najdaljši seznam v enem bloku na Home — več ni "kratek Home". Preostalo
@@ -61,6 +62,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
               padding: EdgeInsets.fromLTRB(16, 0, 16, 12),
               child: QuickOrderCard(),
             ),
+            const OrderDraftsCard(),
             Padding(
               padding: const EdgeInsets.symmetric(horizontal: 16),
               child: Column(

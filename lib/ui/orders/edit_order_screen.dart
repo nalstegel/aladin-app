@@ -269,6 +269,10 @@ class _EditOrderScreenState extends ConsumerState<EditOrderScreen> {
                 ? 'Išči podjetje …'
                 : 'Išči po imenu ali telefonu …',
             prefixIcon: const Icon(Icons.search),
+            suffixIcon: ClearTextButton(
+              _search,
+              onChanged: (_) => setState(() {}),
+            ),
           ),
         ),
         const SizedBox(height: 8),

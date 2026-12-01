@@ -9,6 +9,7 @@ import '../../models/catalog.dart';
 import '../../models/enums.dart';
 import '../../models/rug_item.dart';
 import '../widgets/common.dart';
+import '../widgets/form_memory.dart';
 
 /// Končno sesanje: kaj se je dejansko delalo, potrditev cene → Pripravljeno.
 class FinishSheet extends ConsumerStatefulWidget {
@@ -32,7 +33,7 @@ class FinishSheet extends ConsumerStatefulWidget {
   ConsumerState<FinishSheet> createState() => _FinishSheetState();
 }
 
-class _FinishSheetState extends ConsumerState<FinishSheet> {
+class _FinishSheetState extends ConsumerState<FinishSheet> with FormMemory {
   final _selected = <String>{};
   late double _discount;
   final _override = TextEditingController();
@@ -55,6 +56,31 @@ class _FinishSheetState extends ConsumerState<FinishSheet> {
       final match = state.extraTemplates.where((t) => t.name == e.name);
       if (match.isNotEmpty) _selected.add(match.first.id);
     }
+    restoreForm();
+  }
+
+  @override
+  String get formKey => 'cena-${widget.item.id}';
+
+  @override
+  String get formVersion => itemFormVersion(widget.item);
+
+  @override
+  Map<String, dynamic> formToJson() => {
+        'selected': _selected.toList(),
+        'discount': _discount,
+        'override': _override.text,
+        'useOverride': _useOverride,
+      };
+
+  @override
+  void formFromJson(Map<String, dynamic> j) {
+    _selected
+      ..clear()
+      ..addAll((j['selected'] as List).cast<String>());
+    _discount = (j['discount'] as num).toDouble();
+    _override.text = j['override'] as String;
+    _useOverride = j['useOverride'] as bool;
   }
 
   @override
@@ -110,6 +136,7 @@ class _FinishSheetState extends ConsumerState<FinishSheet> {
               ),
             ),
             const SizedBox(height: 16),
+            if (formRestored) const RestoredNote(),
             Text(
               'Mere in cena · ${widget.item.id}',
               style:

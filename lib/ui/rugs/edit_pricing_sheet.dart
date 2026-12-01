@@ -8,6 +8,7 @@ import '../../data/providers.dart';
 import '../../models/catalog.dart';
 import '../../models/rug_item.dart';
 import '../widgets/common.dart';
+import '../widgets/form_memory.dart';
 import '../widgets/extra_choice.dart';
 
 /// Popravek že obračunanega kosa: vrsta, mere, doplačila, popust in končna
@@ -34,7 +35,8 @@ class EditPricingSheet extends ConsumerStatefulWidget {
   ConsumerState<EditPricingSheet> createState() => _EditPricingSheetState();
 }
 
-class _EditPricingSheetState extends ConsumerState<EditPricingSheet> {
+class _EditPricingSheetState extends ConsumerState<EditPricingSheet>
+    with FormMemory {
   late final _width = TextEditingController(text: _plain(widget.item.widthCm));
   late final _length =
       TextEditingController(text: _plain(widget.item.lengthCm));
@@ -93,6 +95,41 @@ class _EditPricingSheetState extends ConsumerState<EditPricingSheet> {
     final computed = item.copyWith(clearConfirmedPrice: true).computedPrice;
     final confirmed = item.confirmedPrice;
     _priceTouched = confirmed != null && (confirmed - computed).abs() > 0.005;
+    restoreForm();
+  }
+
+  @override
+  String get formKey => 'popravek-${widget.item.id}';
+
+  @override
+  String get formVersion => itemFormVersion(widget.item);
+
+  @override
+  Map<String, dynamic> formToJson() => {
+        'width': _width.text,
+        'length': _length.text,
+        'manualM2': _manualM2.text,
+        'discount': _discount.text,
+        'price': _price.text,
+        'typeId': _typeId,
+        'selected': [for (final e in _selected.values) e.toJson()],
+        'priceTouched': _priceTouched,
+      };
+
+  @override
+  void formFromJson(Map<String, dynamic> j) {
+    _width.text = j['width'] as String;
+    _length.text = j['length'] as String;
+    _manualM2.text = j['manualM2'] as String;
+    _discount.text = j['discount'] as String;
+    _price.text = j['price'] as String;
+    _typeId = j['typeId'] as String?;
+    _selected.clear();
+    for (final e in j['selected'] as List) {
+      final extra = AppliedExtra.fromJson(e as Map<String, dynamic>);
+      _selected[extra.name] = extra;
+    }
+    _priceTouched = j['priceTouched'] as bool;
   }
 
   @override
@@ -284,6 +321,7 @@ class _EditPricingSheetState extends ConsumerState<EditPricingSheet> {
               ),
             ),
             const SizedBox(height: 14),
+            if (formRestored) const RestoredNote(),
             Text(
               'Uredi kos · ${item.id}',
               style: const TextStyle(fontSize: 20, fontWeight: FontWeight.w800),

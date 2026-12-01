@@ -10,6 +10,7 @@ import '../../models/catalog.dart';
 import '../../models/order.dart';
 import '../../models/rug_item.dart';
 import '../widgets/common.dart';
+import '../widgets/form_memory.dart';
 import '../widgets/extra_choice.dart';
 
 /// Hitre mere. Prve tri so gumbi za površino (v3 spec §4: "1 m²", "2 m²",
@@ -54,7 +55,8 @@ class QuickFinishSheet extends ConsumerStatefulWidget {
   ConsumerState<QuickFinishSheet> createState() => _QuickFinishSheetState();
 }
 
-class _QuickFinishSheetState extends ConsumerState<QuickFinishSheet> {
+class _QuickFinishSheetState extends ConsumerState<QuickFinishSheet>
+    with FormMemory {
   late final _width = TextEditingController(
     text: widget.item.widthCm?.toStringAsFixed(0) ?? '',
   );
@@ -100,6 +102,42 @@ class _QuickFinishSheetState extends ConsumerState<QuickFinishSheet> {
       final match = state.extraTemplates.where((t) => t.name == e.name);
       if (match.isNotEmpty) _selected[match.first.id] = e.value;
     }
+    restoreForm();
+  }
+
+  @override
+  String get formKey => 'obracun-${widget.item.id}';
+
+  @override
+  String get formVersion => itemFormVersion(widget.item);
+
+  @override
+  Map<String, dynamic> formToJson() => {
+        'width': _width.text,
+        'length': _length.text,
+        'override': _override.text,
+        'typeId': _typeId,
+        'quickSize': _selectedQuickSize,
+        'customSize': _customSize,
+        'selected': _selected,
+        'discount': _discount,
+        'useOverride': _useOverride,
+      };
+
+  @override
+  void formFromJson(Map<String, dynamic> j) {
+    _width.text = j['width'] as String;
+    _length.text = j['length'] as String;
+    _override.text = j['override'] as String;
+    _typeId = j['typeId'] as String?;
+    _selectedQuickSize = j['quickSize'] as int?;
+    _customSize = j['customSize'] as bool;
+    _selected
+      ..clear()
+      ..addAll((j['selected'] as Map)
+          .map((k, v) => MapEntry(k as String, (v as num).toDouble())));
+    _discount = (j['discount'] as num).toDouble();
+    _useOverride = j['useOverride'] as bool;
   }
 
   @override
@@ -194,6 +232,7 @@ class _QuickFinishSheetState extends ConsumerState<QuickFinishSheet> {
               ),
             ),
             const SizedBox(height: 14),
+            if (formRestored) const RestoredNote(),
             Text(
               'Hitri obračun · ${widget.item.id}',
               style: const TextStyle(fontSize: 20, fontWeight: FontWeight.w800),

@@ -17,6 +17,7 @@ import '../models/status_event.dart';
 import 'app_state.dart';
 import 'json_diff.dart';
 import 'order_phases.dart';
+import 'outbox.dart';
 import 'seed.dart';
 import 'store.dart';
 import 'sync_status.dart';
@@ -30,6 +31,9 @@ class Repository extends StateNotifier<AppState> {
     SyncStatusNotifier? syncStatus,
     this.watchRetryDelay = const Duration(seconds: 15),
     this.offlineDelay = const Duration(seconds: 5),
+    this.stallDelay = const Duration(seconds: 20),
+    this.recoverRetryDelay = const Duration(seconds: 60),
+    this.sentNoticeDuration = const Duration(seconds: 6),
   })  : syncStatus = syncStatus ?? SyncStatusNotifier(),
         super(const AppState());
 
@@ -42,6 +46,15 @@ class Repository extends StateNotifier<AppState> {
   /// najprej vrne predpomnilnik, zato kratek izpad ni opozorilo.
   final Duration offlineDelay;
 
+  /// Čez koliko časa znova poskusimo poslati zadržane spremembe.
+  final Duration recoverRetryDelay;
+
+  /// Koliko časa je vidno obvestilo, da so zadržane spremembe poslane.
+  final Duration sentNoticeDuration;
+
+  /// Po kolikem času nepotrjen zapis velja za obstalega.
+  final Duration stallDelay;
+
   /// Čez koliko časa poskusimo znova poslušati bazo, če je poslušalec umrl.
   final Duration watchRetryDelay;
   bool _loaded = false;
@@ -50,6 +63,12 @@ class Repository extends StateNotifier<AppState> {
   Timer? _watchRetry;
   Timer? _offlineTimer;
   int _pendingSaves = 0;
+  int _stalledSaves = 0;
+  final _stallTimers = <Timer>{};
+  Timer? _recoverRetry;
+  Timer? _sentNotice;
+  int _catchingUp = 0;
+  int _failedWhileCatchingUp = 0;
 
   bool get isLoaded => _loaded;
 
@@ -60,6 +79,13 @@ class Repository extends StateNotifier<AppState> {
     if (saved == null) await _store.save(state, previous: const AppState());
 
     _watchRemote();
+
+    // Zapisi izpred ponovnega zagona lahko še čakajo v vrsti na napravi.
+    final old = _store.pendingWrites();
+    _track(old, counted: false);
+    unawaited(old.then((_) => _setSync((s) => s.copyWith(checked: true))));
+    _store.checkLocalCopy();
+    refreshUnsent();
   }
 
   /// Spremembe z drugih telefonov sprejmemo takoj, brez ponovnega zagona.
@@ -103,7 +129,9 @@ class Repository extends StateNotifier<AppState> {
         if (connected) {
           _offlineTimer?.cancel();
           _offlineTimer = null;
+          final wasOffline = syncStatus.mounted && syncStatus.state.offline;
           _setSync((s) => s.copyWith(offline: false));
+          if (wasOffline) _onReconnected();
         } else {
           _offlineTimer ??= Timer(offlineDelay, () {
             _offlineTimer = null;
@@ -112,6 +140,72 @@ class Repository extends StateNotifier<AppState> {
         }
       },
       onError: (Object _) {},
+    );
+  }
+
+  /// Povezava se je vrnila: kar je nastalo brez nje, gre zdaj v bazo.
+  void _onReconnected() {
+    if (_pendingSaves > 0) {
+      _catchingUp = _pendingSaves;
+      _failedWhileCatchingUp = 0;
+      _setSync((s) => s.copyWith(syncing: _catchingUp));
+    }
+    unawaited(recoverUnsent());
+  }
+
+  /// Pošlje spremembe, ki so ostale na telefonu izpred ponovnega zagona.
+  Future<void> recoverUnsent() async {
+    final uid = state.currentUserId;
+    if (uid == null) return;
+    _recoverRetry?.cancel();
+    final before = _store.unsent().where((e) => !e.conflict).length;
+    if (before > 0) _setSync((s) => s.copyWith(syncing: before));
+    var left = before;
+    final conflictsBefore = _store.unsent().where((e) => e.conflict).length;
+    try {
+      left = await _store.recoverUnsent(uid);
+    } catch (e) {
+      debugPrint('Pošiljanje zadržanih sprememb ni uspelo: $e');
+    }
+    if (!mounted) return;
+    refreshUnsent();
+    final after = _store.unsent();
+    final waiting = after.where((e) => !e.conflict).length;
+    final conflicts = after.where((e) => e.conflict).length - conflictsBefore;
+    if (before > 0) {
+      _setSync((s) => s.copyWith(syncing: 0));
+      reportSent(before - waiting - conflicts);
+    }
+    if (left > 0) {
+      _recoverRetry = Timer(recoverRetryDelay, recoverUnsent);
+    }
+  }
+
+  /// Spremembe, ki jih strežnik ni potrdil, za pregled v aplikaciji.
+  List<OutboxEntry> get unsent => _store.unsent();
+
+  void dismissUnsent(String id) {
+    _store.dismissUnsent(id);
+    refreshUnsent();
+  }
+
+  void refreshUnsent() {
+    final all = _store.unsent();
+    _setSync((s) => s.copyWith(
+          stored: all.where((e) => !e.conflict).length,
+          conflicts: all.where((e) => e.conflict).length,
+          storageFailing: _store.localCopyFailing,
+        ));
+  }
+
+  /// Kratko obvestilo "poslano"; samo izgine.
+  void reportSent(int count) {
+    if (count <= 0) return;
+    _setSync((s) => s.copyWith(sent: s.sent + count));
+    _sentNotice?.cancel();
+    _sentNotice = Timer(
+      sentNoticeDuration,
+      () => _setSync((s) => s.copyWith(sent: 0)),
     );
   }
 
@@ -126,6 +220,11 @@ class Repository extends StateNotifier<AppState> {
   void dispose() {
     _watchRetry?.cancel();
     _offlineTimer?.cancel();
+    for (final t in _stallTimers) {
+      t.cancel();
+    }
+    _recoverRetry?.cancel();
+    _sentNotice?.cancel();
     _remoteSub?.cancel();
     _connectionSub?.cancel();
     super.dispose();
@@ -138,6 +237,12 @@ class Repository extends StateNotifier<AppState> {
     next = _stampHistory(previous, next);
     state = next;
     _track(_store.save(next, previous: previous));
+    // Kopija na telefon se zapiše sinhrono, zato je izid že znan.
+    final failing = _store.localCopyFailing;
+    if (syncStatus.mounted &&
+        failing != syncStatus.state.storageFailing) {
+      _setSync((s) => s.copyWith(storageFailing: failing));
+    }
   }
 
   /// Vsak nov dogodek v zgodovini kosa dobi VSE podatke kosa ob tistem
@@ -207,18 +312,42 @@ class Repository extends StateNotifier<AppState> {
   /// Šteje zapise, ki čakajo na strežnik, in zapomni zavrnjene. Zavrnjen zapis
   /// (pravila, izbrisan dokument, napaka podpisa) bi sicer ostal neviden:
   /// telefon bi kazal spremembo, ki je v bazi ni.
-  void _track(Future<void> save) {
-    _pendingSaves++;
+  void _track(Future<void> save, {bool counted = true}) {
+    if (counted) _pendingSaves++;
     _setSync((s) => s.copyWith(pending: _pendingSaves));
+    var stalled = false;
+    final timer = Timer(stallDelay, () {
+      stalled = true;
+      _stalledSaves++;
+      _setSync((s) => s.copyWith(stalled: _stalledSaves));
+    });
+    _stallTimers.add(timer);
     save.then<void>(
       (_) {},
       onError: (Object error, StackTrace stack) {
         debugPrint('Shranjevanje ni uspelo: $error\n$stack');
+        _failedWhileCatchingUp++;
         _setSync((s) => s.copyWith(failed: s.failed + 1));
+        if (mounted) refreshUnsent();
       },
     ).whenComplete(() {
-      _pendingSaves--;
-      _setSync((s) => s.copyWith(pending: _pendingSaves));
+      timer.cancel();
+      _stallTimers.remove(timer);
+      if (counted) _pendingSaves--;
+      if (stalled) _stalledSaves--;
+      _setSync(
+        (s) => s.copyWith(pending: _pendingSaves, stalled: _stalledSaves),
+      );
+      if (counted && _catchingUp > 0) {
+        if (_pendingSaves > 0) {
+          _setSync((s) => s.copyWith(syncing: _pendingSaves));
+        } else {
+          final done = _catchingUp - _failedWhileCatchingUp;
+          _catchingUp = 0;
+          _setSync((s) => s.copyWith(syncing: 0));
+          reportSent(done);
+        }
+      }
     });
   }
 
@@ -251,6 +380,9 @@ class Repository extends StateNotifier<AppState> {
     // [_watchRemote]) — brez tega bi telefon do ponovnega zagona videl samo
     // zastarele podatke.
     if (_loaded && _remoteSub == null) _watchRemote();
+    scheduleMicrotask(() {
+      if (mounted) unawaited(recoverUnsent());
+    });
 
     final existing = state.user(uid);
 
@@ -395,12 +527,8 @@ class Repository extends StateNotifier<AppState> {
     // [reservedSeq] dodeli strežnik (glej [reserveOrderSeq]). Brez njega
     // (testi, shrambe brez strežnika) vzamemo naslednjo številko iz svojega
     // števca, vendar nikoli take, ki je naročilo že ima.
-    var seq = reservedSeq ?? state.nextOrderSeq(location);
-    if (reservedSeq == null) {
-      while (state.order(buildOrderId(location, seq)) != null) {
-        seq++;
-      }
-    } else if (state.order(buildOrderId(location, seq)) != null) {
+    final seq = reservedSeq ?? _nextOrderSeq(location);
+    if (state.order(buildOrderId(location, seq)) != null) {
       throw StateError('Naročilo ${buildOrderId(location, seq)} že obstaja');
     }
     final id = buildOrderId(location, seq);
@@ -479,7 +607,18 @@ class Repository extends StateNotifier<AppState> {
   /// kot `reservedSeq`. Brez povezave vrže napako: številke ne sme izdati
   /// telefon sam, sicer jo lahko hkrati dobi tudi drug telefon.
   Future<int> reserveOrderSeq(OrderLocation location) =>
-      _store.reserveOrderSeq(location, localNext: state.nextOrderSeq(location));
+      _store.reserveOrderSeq(location, localNext: _nextOrderSeq(location));
+
+  /// Vedno za najvišjo znano številko: vrzeli izbrisanih naročil se ne
+  /// zapolnjujejo, tudi če bi števec kdaj zaostal.
+  int _nextOrderSeq(OrderLocation location) {
+    var next = state.nextOrderSeq(location);
+    for (final o in state.orders) {
+      final n = orderSeqOf(location, o.id);
+      if (n != null && n >= next) next = n + 1;
+    }
+    return next;
+  }
 
   /// Strežnik dodeli številko za nov kos obstoječega naročila; podajte jo v
   /// [addItemToOrder] kot `index`.
@@ -644,7 +783,12 @@ class Repository extends StateNotifier<AppState> {
     ];
     final orders = [...state.orders];
     final oi = orders.indexWhere((o) => o.id == item.orderId);
-    orders[oi] = order.copyWith(itemCount: total);
+    // Številka odstranjenega kosa se zapomni, da je ne dobi nov kos (tudi pri
+    // naročilih iz časa pred `lastItemIndex`).
+    orders[oi] = order.copyWith(
+      itemCount: total,
+      lastItemIndex: _nextItemIndex(item.orderId) - 1,
+    );
 
     _commit(_recompute(
       state.copyWith(items: items, orders: orders),

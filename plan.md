@@ -1351,23 +1351,44 @@ spremenili. ⚑ = odločitev, ki je ni podal lastnik.
    `Repository._recompute()` and the corresponding tests in
    `test/production_flow_test.dart`.
 
-### 4.20 — Izguba podatkov: zastarel telefon povozi delo drugih — POPRAVLJENO v kodi (2026-11-27)
+### 4.20 — Izguba podatkov (25.–27. 11. 2026) — POPRAVLJENO v kodi (2026-11-27, dopolnjeno 2026-12-01)
 
 **Kaj se je zgodilo.** Lastnik je 4 ure sesal in vpisoval dolžine; vse se je naenkrat
 vrnilo za en korak nazaj. Prej se je že 2–4-krat zgodilo, da se je cel Arhiv
-„odarhiviral". V Firebase konzoli ni zgodovine (Firestore je ne hrani).
+„odarhiviral". 1. 12. je sken stare etikete LJ-295 (Darja Renčelj) odprl drugo
+stranko (Miran Kepic).
 
-**Vzrok (potrjen s simulacijo, ne z dejanskimi podatki).** `FirestoreStore.save()` je
+**Pregled žive baze 1. 12. (PITR, `updateTime`, `history`).** Med 25. 11. 12:14 in
+27. 11. 12:29 strežnik NI prejel nobenega zapisa, ki bi bil še viden. Noben kos v tem
+oknu ni bil spremenjen in vrnjen, torej ni bil povožen: delo ni zapustilo telefona.
+Naročilo LJ-295 je na strežniku od nastanka Miranovo.
+
+**Najverjetnejši mehanizem (ponovljen v testu na stari kodi; sprožilec 25. 11. ni
+dokazan).** Stari `save()` je PRED zapisom čakal na nalaganje podpisa v Storage. Če je
+nalaganje obstalo, zapis ni prišel niti v čakalno vrsto Firestora, vsak naslednji
+zapis pa je isto naročilo spet štel za spremenjeno in spet čakal. Telefon je vse
+kazal samo iz pomnilnika; ob prvem posnetku je `state` zamenjalo stanje iz baze. Z
+naročilom je izginila tudi nova stranka, števec se je vrnil in **ista številka je bila
+izdana drugič** — zato sta LJ-295 dobila Darja (etiketa) in Miran (baza).
+
+**Prvotna razlaga z 27. 11. je bila za ta dogodek napačna.** Trdila je, da je zastarel
+telefon povozil delo drugih. Ta napaka je bila resnična (spodaj, potrjena v testu) in
+je popravljena, vendar te izgube ne pojasni. Za odarhiviranje dokaza ni; možna razloga
+sta zastarel telefon in „Uredi naročilo" (točka 10).
+
+**Od 28. 11. (nova različica)** v bazi ne manjka nobeno izdano naročilo razen v
+aplikaciji izbrisanega MB-017; zapisov brez vnosa v `history` pregled ni našel.
+
+⚠ **Etikete, natisnjene pred 28. 11., s številko od LJ-295, MB-014 ali CE-008 naprej**
+lahko pripadajo izgubljenemu naročilu. Sken take etikete premakne kos druge stranke.
+
+**Napaka z zastarelim telefonom.** `FirestoreStore.save()` je
 primerjal novo stanje z lastnim spominom `_lastSaved`. Ta se je postavljal na dveh
 mestih (ob vsakem prejetem posnetku in ob koncu vsakega zapisa) in se je razšel s
 stanjem, ki ga je telefon dejansko imel: vsak posnetek ustvari NOVE instance vseh
 dokumentov zbirke, `identical()` jih potem ni več prepoznal. Naslednja sprememba
-*enega* kosa je zato **zapisala celotno zbirko** (v testu: 17 od 17 kosov) — z
-vrednostmi, ki jih je telefon imel v glavi. Če je bil ta pogled zastarel (telefon
-brez signala, poslušalec mrtev po odjavi/prijavi, zakasnel posnetek), je ta
-množični zapis ob vrnitvi povezave povozil vse, kar so medtem naredili drugi.
-Firestore je „zadnji zapis zmaga", brez zgodovine. To pojasni tudi odarhiviranje:
-`archivedAt` je na dokumentu naročila.
+*enega* kosa je zato **zapisala celotno zbirko** (v testu: 17 od 17 kosov) z
+vrednostmi, ki jih je telefon imel v pomnilniku — tudi zastarelimi.
 
 **Popravki:**
 1. `DataStore.save(next, previous:)` — Repository poda stanje pred spremembo,
@@ -1433,9 +1454,8 @@ zakasnjeno potrditvijo, načinom brez povezave, `update` in zavrnitvijo zapisa),
     `functions/` (`orderReady`) — tam bi tak primer ostal brez obvestila.
 12. **Zapis, ki ga baza zavrne, ne odnese ostalih** (`FirestoreStore._commitChunk`):
     zavrnjen paket se ponovi po en zapis in izpadejo samo tisti, ki so res slabi
-    (`SaveFailure`, viden kot trak). **Podpis, ki ga ni mogoče naložiti** (brez
-    signala, 30 s) ostane v dokumentu naročila (`signatureBase64`), vračilo se zapiše
-    vseeno; prej bi bilo vračilo izgubljeno.
+    (`SaveFailure`, viden kot trak). **Podpis** gre v bazo
+    takoj z vračilom (točka 16).
 13. **Vračanje iz zgodovine**: `functions/restore-history.js --at <čas>` (suho
     zaganjanje, `--apply` za zapis) razveljavi spremembe po času T od najnovejše
     proti najstarejši (`functions/history_restore.js`, `npm test`). Potrebuje
@@ -1450,8 +1470,8 @@ zakasnjeno potrditvijo, načinom brez povezave, `update` in zavrnitvijo zapisa),
     Zdaj transakcija prebere števec in **preveri, da naročilo s to številko ne
     obstaja** (zaostal števec ne more povoziti obstoječega), nato števec poveča. Števca
     ne piše več noben navaden zapis (stari zapis vseh štirih števcev ga je lahko
-    vrnil nazaj); izjema je prvi zagon z demo podatki. **Brez povezave novega
-    naročila ni mogoče ustvariti** (sporočilo v aplikaciji; Hiter vnos in Novo
+    vrnil nazaj); izjema je prvi zagon z demo podatki. Brez povezave novo
+    naročilo počaka na telefonu (točka 19) (sporočilo v aplikaciji; Hiter vnos in Novo
     naročilo; med čakanjem je gumb onemogočen). Enako „Dodaj kos“.
     Številka kosa ni več `število + 1`: po odstranitvi srednjega kosa je ta povozil
     obstoječega (`-3`). Zdaj je prva številka, ki je v naročilu ni imel noben kos, tudi
@@ -1463,6 +1483,49 @@ zakasnjeno potrditvijo, načinom brez povezave, `update` in zavrnitvijo zapisa),
     `Repository.resetToSeed`, `DataStore.clear`): ob vpisu PONASTAVI je admin pobrisal
     celotno skupno bazo vseh zaposlenih; v živi aplikaciji je to naložena puška. Demo
     podatki se naložijo še vedno, a samo ob prvem zagonu na prazni bazi.
+
+16. **Vračilo se zapiše pred nalaganjem podpisa** (2026-12-01). `save()` pred prvim
+    `commit()` nima nobenega `await`: vračilo gre v bazo takoj s podpisom v dokumentu
+    (`signatureBase64`), `_moveSignature` ga v ozadju naloži v Storage in zamenja z
+    URL-jem (samo ti dve polji). Če ne uspe, podpis ostane v naročilu. Vmesna
+    različica (27. 11.) je na podpis še čakala do 30 s.
+17. **Obstal zapis je viden** (2026-12-01): zapis, ki ga strežnik ne potrdi v 20 s,
+    čeprav je telefon povezan, pokaže trak „Spremembe še niso v bazi"
+    (`SyncStatus.stalled`). Šteje tudi zapise izpred ponovnega zagona
+    (`DataStore.pendingWrites` → `waitForPendingWrites`).
+
+18. **Kopija vsega nepotrjenega na telefonu** (2026-12-01, `outbox.dart`,
+    `local_files.dart`). Vsako shranjevanje gre PRED pošiljanjem (sinhrono) v datoteko
+    v mapi aplikacije in izgine, ko ga strežnik potrdi. Ob zagonu/prijavi/vrnitvi
+    povezave `recoverUnsent` pošlje ostanek, najprej pa počaka Firestorovo vrsto.
+    Zapis v `history` gre zdaj v ISTEM paketu kot sprememba; ker pravila zgodovine ne
+    dovolijo prepisati, baza isto spremembo sprejme največ enkrat (tudi če jo pozneje
+    pošlje še Firestore). Zadržana sprememba nikoli ne povozi novejše vrednosti: taka
+    ostane v Več → Varnostne kopije kot `conflict`. Pošiljajo se samo spremembe
+    prijavljenega uporabnika. Napaka diska dela ne ustavi.
+19. **Naročilo brez povezave** (`order_drafts.dart`): shrani se na telefon in čaka na
+    številko; ko se povezava vrne, dobi naslednjo in se pokaže na Danes („natisnite
+    etikete"). ⚑ Odločitev agenta (lastnik ni odgovoril): brez vnaprej rezerviranih
+    številk, zato brez povezave ni etikete, številke pa so po vrsti. „Dodaj kos" še
+    vedno potrebuje povezavo.
+20. **Številke nikoli ne padejo in ne zapolnjujejo vrzeli**: rezervacija začne za
+    najvišjim znanim naročilom, pravila (`match /meta`) števcu ne dovolijo padca,
+    `removeItemFromOrder` si zapomni najvišjo številko kosa. **Pravila je treba
+    namestiti.** Brisanje drugih ID-jev ne spremeni.
+21. **Trakovi sinhronizacije**: pošiljam (moder), uspelo (zelen, 6 s), ni uspelo
+    (temen, ostane, „Preglej"). Odjava opozori, če kaj še čaka.
+22. X za brisanje v iskalnih poljih (`ClearTextButton`); pošta in kraj sledita območju
+    (LJ 1000, MB 2000, CE 3000; DOL prazno), ročnega vnosa ne povozita.
+
+23. **Nedokončan vnos preživi ugasnjeno aplikacijo** (`FormMemory`, mapa `forms`): Hitri
+    obračun, cena, Uredi kos, doplačila ob prevzemu, poskenirani kosi vračila, Hiter
+    vnos. Zapiše se ob vsakem `setState`, izbriše, ko obrazec zaposleni sam zapre; star
+    vnos (3 dni) ali vnos za kos, ki se je medtem spremenil, se zavrže. Celotni Novo
+    naročilo, Uredi naročilo, obrazec stranke in sam podpis niso zajeti.
+24. **Opozorilo, če telefon ne more pisati** (`Outbox.check` ob zagonu in vsako
+    shranjevanje; `SyncStatus.storageFailing`). Delo gre kljub temu v Firestore.
+25. **Stalna oznaka** nad spodnjo vrstico: „Vse s tega telefona je v bazi" /
+    „Shranjujem" / „Preverjam"; ob vsaki težavi jo zamenja trak.
 
 Testi: `test/firestore_store_test.dart` (ponarejen Firestore z lokalnim pogledom,
 zakasnjeno potrditvijo, načinom brez povezave, `update`, `arrayUnion`, zavrnitvijo
@@ -1477,10 +1540,9 @@ zapisa in zbirko `history`), `test/sync_test.dart`, `test/sync_banner_test.dart`
   svojega (okno ~4 s snackbara).
 - Dva telefona, ki hkrati spremenita **isto polje** istega dokumenta (razen
   `history`), še vedno „zadnji zapis zmaga" — a vsaka sprememba je v `history`.
-- Zavrnjenega zapisa aplikacija ne ponovi sama; zaposleni ga mora vnesti znova.
 - Shranjen status naročila lahko ostane zastarel v bazi (izpeljava je samo lokalna).
-- Priporočeno v Firebase konzoli: vklopiti Point-in-time recovery (Firestore →
-  Disaster recovery, 7 dni zgodovine) in dnevne varnostne kopije.
+- Point-in-time recovery (7 dni) in dnevne varnostne kopije (30 dni) so vklopljene
+  (preverjeno 2026-12-01). Povrnejo samo to, kar je prišlo na strežnik.
 
 ## 6. Original spec (verbatim, Slovenian) — ground truth for requirements
 

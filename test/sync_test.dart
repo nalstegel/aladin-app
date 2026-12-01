@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:aladin/data/app_state.dart';
+import 'package:aladin/data/outbox.dart';
 import 'package:aladin/data/repository.dart';
 import 'package:aladin/data/store.dart';
 import 'package:aladin/models/customer.dart';
@@ -49,6 +50,24 @@ class _FakeSyncStore implements DataStore {
   @override
   Future<int> reserveItemIndex(String orderId, {required int localNext}) async =>
       localNext;
+
+  @override
+  Future<void> pendingWrites() async {}
+
+  @override
+  List<OutboxEntry> unsent() => const [];
+
+  @override
+  Future<int> recoverUnsent(String uid) async => 0;
+
+  @override
+  void dismissUnsent(String id) {}
+
+  @override
+  bool get localCopyFailing => false;
+
+  @override
+  void checkLocalCopy() {}
 
   final _connection = StreamController<bool>.broadcast();
 
@@ -235,6 +254,28 @@ void main() {
     await Future<void>.delayed(Duration.zero);
     expect(repo.syncStatus.state.pending, 0);
     expect(repo.syncStatus.state.failed, 0);
+  });
+
+  test('zapis, ki ga strežnik dolgo ne potrdi, velja za obstalega', () async {
+    final fast = Repository(
+      store,
+      stallDelay: const Duration(milliseconds: 20),
+    );
+    await fast.init();
+    fast.setCurrentUser('u-marko');
+    await Future<void>.delayed(const Duration(milliseconds: 60));
+    expect(fast.syncStatus.state.stalled, 0);
+
+    store.holdSaves = Completer<void>();
+    fast.setCurrentUser('u-nal');
+    await Future<void>.delayed(const Duration(milliseconds: 60));
+    expect(fast.syncStatus.state.stalled, 1);
+    expect(fast.syncStatus.state.needsAttention, isTrue);
+
+    store.holdSaves!.complete();
+    await Future<void>.delayed(const Duration(milliseconds: 5));
+    expect(fast.syncStatus.state.stalled, 0);
+    fast.dispose();
   });
 
   test('izpad povezave se pokaže po premoru, vrnitev ga skrije', () async {
