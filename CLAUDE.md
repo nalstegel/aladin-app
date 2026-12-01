@@ -231,7 +231,8 @@ bound to an `AppUser` via `Repository.bindAuthUser`) → `AppShell`.
   with `compareOrderIds` (`core/order_id.dart`), never `id.compareTo` or a
   timestamp: ids are parsed (`LJ10-001` after `LJ2-001`, `-10` after `-2`), and a
   mixed list groups by region in filter order (LJ, MB, CE, DOL). The only
-  exception is Dostave, whose manual drag order (`vanOrder`) wins once set.
+  exceptions are Dostave and Naročila, whose manual drag order (`vanOrder` /
+  `intakeOrder`, `sortedForVan` / `sortedForIntake`) wins once set.
 - Any button that completes a return must go through `ReturnFlowScreen`. The
   dashboard's "Vrni" only opens it — the scan-every-item-then-sign gate is the
   feature, not an obstacle to route around.

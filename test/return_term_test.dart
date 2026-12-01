@@ -550,7 +550,7 @@ void main() {
         expect(find.text('Vse (2)'), findsOneWidget);
         expect(find.text('Vrni'), findsNWidgets(2));
         expect(find.text('Iz kombija'), findsOneWidget);
-        expect(find.byIcon(Icons.drag_indicator), findsNWidgets(2));
+        expect(find.byIcon(Icons.drag_handle), findsNWidgets(2));
       });
 
       testWidgets('zamujen dan je izpisan z datumom', (tester) async {

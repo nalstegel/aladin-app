@@ -589,29 +589,15 @@ class _DeliveryRow extends ConsumerWidget {
         children: [
           Row(
             children: [
-              // Majhen ročaj za vlečenje; dolg pritisk kjerkoli na kartici
-              // deluje enako.
-              ReorderableDragStartListener(
-                index: index,
-                child: Padding(
-                  padding: const EdgeInsets.only(right: 8, top: 2, bottom: 2),
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      const Icon(
-                        Icons.drag_indicator,
-                        size: 22,
-                        color: AppColors.textMuted,
-                      ),
-                      Text(
-                        '${index + 1}',
-                        style: const TextStyle(
-                          fontSize: 13,
-                          fontWeight: FontWeight.w800,
-                          color: AppColors.textMuted,
-                        ),
-                      ),
-                    ],
+              CardDragHandle(index: index),
+              Padding(
+                padding: const EdgeInsets.only(right: 8),
+                child: Text(
+                  '${index + 1}',
+                  style: const TextStyle(
+                    fontSize: 13,
+                    fontWeight: FontWeight.w800,
+                    color: AppColors.textMuted,
                   ),
                 ),
               ),

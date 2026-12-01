@@ -67,11 +67,22 @@ extension OrderPhaseX on OrderPhase {
 /// uporabnik z vlečenjem spremeni vrstni red, se ta shrani v `vanOrder` in
 /// ostane — ročno razvrščena naročila so pred njimi, naročila, ki so v Dostave
 /// prišla pozneje (brez številke), pa za njimi, spet po ID-ju.
-List<WorkOrder> sortedForVan(Iterable<WorkOrder> orders) {
+List<WorkOrder> sortedForVan(Iterable<WorkOrder> orders) =>
+    _sortedManually(orders, (o) => o.vanOrder);
+
+/// Vrstni red naročil v zavihku Naročila: enako kot v Dostavah, le da je ročno
+/// mesto v `intakeOrder`.
+List<WorkOrder> sortedForIntake(Iterable<WorkOrder> orders) =>
+    _sortedManually(orders, (o) => o.intakeOrder);
+
+List<WorkOrder> _sortedManually(
+  Iterable<WorkOrder> orders,
+  int? Function(WorkOrder) rank,
+) {
   return orders.toList()
     ..sort((a, b) {
-      final ar = a.vanOrder;
-      final br = b.vanOrder;
+      final ar = rank(a);
+      final br = rank(b);
       if (ar != null && br != null) {
         final c = ar.compareTo(br);
         return c != 0 ? c : compareOrderIds(a.id, b.id);

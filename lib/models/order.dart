@@ -82,6 +82,9 @@ class WorkOrder {
   /// `Repository.reorderVan` jo nastavi vsem naročilom v kombiju.
   final int? vanOrder;
 
+  /// Ročno mesto v zavihku Naročila (vlečenje kartic); null = po ID-ju.
+  final int? intakeOrder;
+
   /// When the order was moved to the archive (Več → Arhiv). Meant for old
   /// orders that were handed back in practice but never completed in the app.
   /// This is a flag, not a status: the status stays derived from the items and
@@ -122,6 +125,7 @@ class WorkOrder {
     this.inVanAt,
     this.calledAt,
     this.vanOrder,
+    this.intakeOrder,
     this.archivedAt,
     this.lastItemIndex,
   });
@@ -197,6 +201,7 @@ class WorkOrder {
     DateTime? inVanAt,
     DateTime? calledAt,
     int? vanOrder,
+    int? intakeOrder,
     DateTime? archivedAt,
     int? lastItemIndex,
     bool clearInVanAt = false,
@@ -208,6 +213,7 @@ class WorkOrder {
     bool clearDeliveryAt = false,
     bool clearDeliveryWindowEnd = false,
     bool clearVanOrder = false,
+    bool clearIntakeOrder = false,
     bool clearDueAt = false,
   }) {
     return WorkOrder(
@@ -242,6 +248,8 @@ class WorkOrder {
       calledAt: clearCalledAt ? null : (calledAt ?? this.calledAt),
       vanOrder:
           clearInVanAt || clearVanOrder ? null : (vanOrder ?? this.vanOrder),
+      intakeOrder:
+          clearIntakeOrder ? null : (intakeOrder ?? this.intakeOrder),
       archivedAt: clearArchivedAt ? null : (archivedAt ?? this.archivedAt),
       lastItemIndex: lastItemIndex ?? this.lastItemIndex,
     );
@@ -274,6 +282,7 @@ class WorkOrder {
         'inVanAt': inVanAt?.toIso8601String(),
         'calledAt': calledAt?.toIso8601String(),
         'vanOrder': vanOrder,
+        'intakeOrder': intakeOrder,
         'archivedAt': archivedAt?.toIso8601String(),
         'lastItemIndex': lastItemIndex,
       };
@@ -315,6 +324,7 @@ class WorkOrder {
       inVanAt: d('inVanAt'),
       calledAt: d('calledAt'),
       vanOrder: j['vanOrder'] as int?,
+      intakeOrder: j['intakeOrder'] as int?,
       archivedAt: d('archivedAt'),
       lastItemIndex: j['lastItemIndex'] as int?,
     );

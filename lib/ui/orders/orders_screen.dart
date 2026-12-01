@@ -359,14 +359,13 @@ class _IntakeListState extends ConsumerState<_IntakeList> {
     final state = ref.watch(repositoryProvider);
     final filter = ref.watch(orderFilterProvider);
 
-    final all =
-        state.orders
-            .where((o) => filter.channel == null || o.channel == filter.channel)
-            .where(
-              (o) => OrderPhase.intake.containsOrder(o, state.itemsOf(o.id)),
-            )
-            .toList()
-          ..sort((a, b) => compareOrderIds(a.id, b.id));
+    final all = sortedForIntake(
+      state.orders
+          .where((o) => filter.channel == null || o.channel == filter.channel)
+          .where(
+            (o) => OrderPhase.intake.containsOrder(o, state.itemsOf(o.id)),
+          ),
+    );
 
     if (all.isEmpty) {
       return _empty(
@@ -395,15 +394,26 @@ class _IntakeListState extends ConsumerState<_IntakeList> {
                   title: 'Ni novih naročil',
                   message: 'V regiji ${_region!.code} ni novih naročil.',
                 )
-              : ListView.separated(
+              : ReorderableListView.builder(
                   padding: const EdgeInsets.fromLTRB(16, 8, 16, 100),
                   itemCount: list.length,
-                  separatorBuilder: (_, _) => const SizedBox(height: 10),
-                  itemBuilder: (_, i) => OrderCard(
-                    list[i],
-                    action: OrderCardAction(
-                      label: 'Prevzeto',
-                      onPressed: () => startPickup(context, list[i]),
+                  onReorderItem: (oldIndex, newIndex) {
+                    final ids = [for (final o in list) o.id];
+                    ids.insert(newIndex, ids.removeAt(oldIndex));
+                    // Filtriran seznam spremeni samo svoj del; druge regije
+                    // obdržijo svoja mesta.
+                    ref.read(repositoryProvider.notifier).reorderIntake(ids);
+                  },
+                  itemBuilder: (_, i) => Padding(
+                    key: ValueKey(list[i].id),
+                    padding: const EdgeInsets.only(bottom: 10),
+                    child: OrderCard(
+                      list[i],
+                      dragIndex: i,
+                      action: OrderCardAction(
+                        label: 'Prevzeto',
+                        onPressed: () => startPickup(context, list[i]),
+                      ),
                     ),
                   ),
                 ),

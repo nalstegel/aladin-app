@@ -713,6 +713,28 @@ class FilterPill extends StatelessWidget {
 }
 
 /// Iskalno polje s pripravljeno ikono.
+/// Ročaj ≡ na levi strani kartice: prijem in vlečenje gor ali dol. Dolg pritisk
+/// kjerkoli na kartici dela enako (`ReorderableListView`).
+class CardDragHandle extends StatelessWidget {
+  const CardDragHandle({super.key, required this.index});
+
+  final int index;
+
+  @override
+  Widget build(BuildContext context) => ReorderableDragStartListener(
+        index: index,
+        child: const Padding(
+          padding: EdgeInsets.only(right: 8, top: 2, bottom: 2),
+          child: Icon(
+            Icons.drag_handle,
+            size: 22,
+            color: AppColors.textMuted,
+            semanticLabel: 'Premakni kartico',
+          ),
+        ),
+      );
+}
+
 class SearchField extends StatelessWidget {
   const SearchField({
     super.key,

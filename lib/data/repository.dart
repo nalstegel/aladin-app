@@ -943,25 +943,51 @@ class Repository extends StateNotifier<AppState> {
   /// redu, ki so jih imela prej, zato ostalih regij ne premešajo.
   void reorderVan(List<String> orderedIds) {
     final now = DateTime.now();
-    final all = sortedForVan(state.orders.where((o) => o.isInDeliveries(now)))
-        .map((o) => o.id)
-        .toList();
+    final rank = _mergedRanks(
+      sortedForVan(state.orders.where((o) => o.isInDeliveries(now))),
+      orderedIds,
+    );
+    if (rank == null) return;
+    _commit(state.copyWith(orders: [
+      for (final o in state.orders)
+        rank.containsKey(o.id) ? o.copyWith(vanOrder: rank[o.id]) : o,
+    ]));
+  }
+
+  /// Ročni vrstni red v zavihku Naročila; enaka pravila kot [reorderVan].
+  void reorderIntake(List<String> orderedIds) {
+    final rank = _mergedRanks(
+      sortedForIntake(state.orders.where(
+        (o) => OrderPhase.intake.containsOrder(o, state.itemsOf(o.id)),
+      )),
+      orderedIds,
+    );
+    if (rank == null) return;
+    _commit(state.copyWith(orders: [
+      for (final o in state.orders)
+        rank.containsKey(o.id) ? o.copyWith(intakeOrder: rank[o.id]) : o,
+    ]));
+  }
+
+  /// Mesta vseh kartic, ko je na prikazanih [orderedIds] (lahko samo ena
+  /// regija) uporabnik spremenil vrstni red: prikazane zasedejo svoja prejšnja
+  /// mesta v novem redu, ostale se ne premaknejo.
+  Map<String, int>? _mergedRanks(
+    List<WorkOrder> current,
+    List<String> orderedIds,
+  ) {
+    final all = [for (final o in current) o.id];
     final moved = orderedIds.where(all.contains).toList();
     final slots = [
       for (var i = 0; i < all.length; i++)
         if (moved.contains(all[i])) i,
     ];
-    if (slots.length != moved.length) return;
+    if (slots.length != moved.length) return null;
     final merged = [...all];
     for (var k = 0; k < moved.length; k++) {
       merged[slots[k]] = moved[k];
     }
-    final rank = {for (var i = 0; i < merged.length; i++) merged[i]: i};
-    final orders = [
-      for (final o in state.orders)
-        rank.containsKey(o.id) ? o.copyWith(vanOrder: rank[o.id]) : o,
-    ];
-    _commit(state.copyWith(orders: orders));
+    return {for (var i = 0; i < merged.length; i++) merged[i]: i};
   }
 
   /// Undo: naročilo ni šlo v kombi — nazaj v Pripravljeno.
@@ -1387,11 +1413,14 @@ class Repository extends StateNotifier<AppState> {
     // skozi V kombi / Pokliči.
     final keepVan = next == OrderStatus.awaitingDelivery;
     final keepCall = next.isHandoverReady || next == OrderStatus.completed;
+    // Ročno mesto v zavihku Naročila velja, dokler je naročilo tam.
+    final keepIntake = next == OrderStatus.scheduledPickup;
 
     if (next == order.status &&
         readyAt == order.readyAt &&
         (keepVan || order.inVanAt == null) &&
-        (keepCall || order.calledAt == null)) {
+        (keepCall || order.calledAt == null) &&
+        (keepIntake || order.intakeOrder == null)) {
       return s;
     }
     orders[oi] = order.copyWith(
@@ -1400,6 +1429,7 @@ class Repository extends StateNotifier<AppState> {
       clearReadyAt: readyAt == null,
       clearInVanAt: !keepVan && next != OrderStatus.completed,
       clearCalledAt: !keepCall,
+      clearIntakeOrder: !keepIntake,
     );
     return s.copyWith(orders: orders);
   }

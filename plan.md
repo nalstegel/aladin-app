@@ -1564,6 +1564,15 @@ Po lastnikovem opisu „Hiter vnos naročila – obstoječe stranke". ⚑ = odlo
   pove „Naš prevzem · termin ni dogovorjen". Starih 24 naročil ni spremenjenih.
 - Celotni obrazec Novo naročilo ni spremenjen. Testi: `test/quick_order_customer_test.dart`.
 
+### 4.22 — Vlečenje kartic v Naročila in Dostave — DONE v kodi (2026-12-01)
+- Ročaj ≡ levo na kartici (`CardDragHandle`); dolg pritisk na kartico dela enako.
+- **Naročila**: `WorkOrder.intakeOrder`, `sortedForIntake`, `Repository.reorderIntake`.
+  Dostave ostanejo pri `vanOrder`. Shranjeno v bazi, torej skupno vsem telefonom.
+  Brez vlečenja velja ID; novo naročilo gre za ročno urejena.
+- ⚑ Filter regije: premik spremeni samo prikazane kartice, druge obdržijo svoja mesta.
+  Vrstni red je en sam (premik v Vse se pozna tudi v filtru regije).
+- Ročno mesto v Naročilih velja, dokler je naročilo tam (`_recompute` ga počisti).
+
 ## 6. Original spec (verbatim, Slovenian) — ground truth for requirements
 
 Evo, ta slika je približno vizualizacija tega, kar imam v mislih. Na izi bi

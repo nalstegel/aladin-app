@@ -1,3 +1,5 @@
+import 'package:aladin/data/order_phases.dart';
+import 'package:aladin/data/repository.dart';
 import 'package:aladin/data/providers.dart';
 import 'package:aladin/data/seed.dart';
 import 'package:aladin/data/store.dart';
@@ -349,6 +351,103 @@ void main() {
       expect(dy(low.id), lessThan(dy(high.id)));
     });
 
+    WorkOrder intake([OrderLocation l = OrderLocation.ljubljana]) {
+      final repo = container.read(repositoryProvider.notifier);
+      return repo.createOrder(
+        customer: repo.state.customers.first,
+        location: l,
+        channel: OrderChannel.delivery,
+        handover: HandoverMode.weDeliver,
+        itemCount: 1,
+      );
+    }
+
+    List<String> sorted() => [
+      for (final o in sortedForIntake(
+        container.read(repositoryProvider).orders,
+      ))
+        o.id,
+    ];
+
+    testWidgets('vlečenje ročaja spremeni vrstni red in ga shrani', (
+      tester,
+    ) async {
+      final a = intake(), b = intake(), c = intake();
+      await pump(tester, const OrdersScreen());
+      expect(find.byIcon(Icons.drag_handle), findsNWidgets(3));
+      double dy(String id) => tester.getTopLeft(find.text(id).first).dy;
+      double dx(Finder f) => tester.getTopLeft(f).dx;
+      expect(
+        dx(find.byIcon(Icons.drag_handle).first),
+        lessThan(dx(find.text(a.id).first)),
+      );
+      expect(dy(a.id), lessThan(dy(b.id)));
+
+      await tester.timedDrag(
+        find.byIcon(Icons.drag_handle).first,
+        Offset(0, dy(c.id) - dy(a.id) + 60),
+        const Duration(milliseconds: 600),
+      );
+      await tester.pumpAndSettle();
+      expect(sorted(), [b.id, c.id, a.id]);
+      expect(dy(a.id), greaterThan(dy(c.id)));
+
+      // Nov zagon aplikacije: isti vrstni red, novo naročilo na konec.
+      final again = Repository(container.read(storeProvider));
+      addTearDown(again.dispose);
+      await again.init();
+      final d = again.createOrder(
+        customer: again.state.customers.first,
+        location: OrderLocation.ljubljana,
+        channel: OrderChannel.delivery,
+        handover: HandoverMode.weDeliver,
+        itemCount: 1,
+      );
+      expect(
+        [for (final o in sortedForIntake(again.state.orders)) o.id],
+        [b.id, c.id, a.id, d.id],
+      );
+    });
+
+    testWidgets('v filtru regije se premakne samo ta regija', (tester) async {
+      final lj1 = intake();
+      final mb1 = intake(OrderLocation.maribor);
+      final lj2 = intake();
+      final mb2 = intake(OrderLocation.maribor);
+      // Privzeto po ID-ju, regije v vrstnem redu filtrov.
+      expect(sorted(), [lj1.id, lj2.id, mb1.id, mb2.id]);
+      await pump(tester, const OrdersScreen());
+      await tester.tap(find.text('MB (2)'));
+      await tester.pump();
+      await tester.timedDrag(
+        find.byIcon(Icons.drag_handle).first,
+        const Offset(0, 220),
+        const Duration(milliseconds: 600),
+      );
+      await tester.pumpAndSettle();
+      expect(sorted(), [lj1.id, lj2.id, mb2.id, mb1.id]);
+
+      container.read(repositoryProvider.notifier).reorderIntake([
+        lj2.id,
+        lj1.id,
+      ]);
+      expect(sorted(), [lj2.id, lj1.id, mb2.id, mb1.id]);
+    });
+
+    test('ročno mesto velja samo v zavihku Naročila', () {
+      final repo = container.read(repositoryProvider.notifier);
+      final a = intake(), b = intake();
+      repo.reorderIntake([b.id, a.id]);
+      expect(repo.state.order(a.id)!.intakeOrder, 1);
+      repo.markOrderPickedUp(a.id);
+      expect(repo.state.order(a.id)!.intakeOrder, isNull);
+      expect(repo.state.order(b.id)!.intakeOrder, 0);
+      expect(
+        WorkOrder.fromJson(repo.state.order(b.id)!.toJson()).intakeOrder,
+        0,
+      );
+    });
+
     testWidgets('zavihek Naročila ima filtre regij, ki samo omejijo seznam', (
       tester,
     ) async {
@@ -457,7 +556,7 @@ void main() {
 
       expect(find.textContaining('Odpri pot'), findsNothing);
       expect(find.byIcon(Icons.alt_route), findsNothing);
-      expect(find.byIcon(Icons.drag_indicator), findsNWidgets(2));
+      expect(find.byIcon(Icons.drag_handle), findsNWidgets(2));
       expect(find.text('1'), findsOneWidget);
       expect(find.text('2'), findsOneWidget);
       expect(find.text('Vrni'), findsNWidgets(2));
@@ -484,7 +583,7 @@ void main() {
       final b = inVan(name: 'Marija Kovač');
       await pump(tester, const DeliveriesList());
 
-      final handle = find.byIcon(Icons.drag_indicator).first;
+      final handle = find.byIcon(Icons.drag_handle).first;
       await tester.timedDrag(
         handle,
         const Offset(0, 320),
@@ -511,7 +610,7 @@ void main() {
       expect(find.text('Vse (2)'), findsOneWidget);
       await tester.tap(find.text('MB (1)'));
       await tester.pump();
-      expect(find.byIcon(Icons.drag_indicator), findsOneWidget);
+      expect(find.byIcon(Icons.drag_handle), findsOneWidget);
       expect(find.text('1 naročilo'), findsOneWidget);
     });
   });

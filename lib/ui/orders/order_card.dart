@@ -18,13 +18,16 @@ class OrderCardAction {
 }
 
 class OrderCard extends ConsumerWidget {
-  const OrderCard(this.order, {super.key, this.action});
+  const OrderCard(this.order, {super.key, this.action, this.dragIndex});
 
   final WorkOrder order;
 
   /// Gumb na dnu kartice ("Prevzemi", "Vrni"). Brez njega je kartica samo
   /// povezava na podrobnosti.
   final OrderCardAction? action;
+
+  /// Mesto v seznamu, ki ga je mogoče urejati z vlečenjem; null = brez ročaja.
+  final int? dragIndex;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -59,6 +62,7 @@ class OrderCard extends ConsumerWidget {
         children: [
           Row(
             children: [
+              if (dragIndex != null) CardDragHandle(index: dragIndex!),
               Text(
                 order.number,
                 style: const TextStyle(
