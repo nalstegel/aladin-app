@@ -22,10 +22,20 @@ class Fmt {
   static String time(DateTime? d) => d == null ? '—' : _time.format(d);
   static String dateTime(DateTime? d) => d == null ? '—' : _dateTime.format(d);
 
+  /// Dogovorjen je samo dan: termin od 00:00 do 23:59.
+  static bool isAllDay(DateTime? start, DateTime? end) =>
+      start != null &&
+      end != null &&
+      start.hour == 0 &&
+      start.minute == 0 &&
+      end.hour == 23 &&
+      end.minute == 59;
+
   /// "08:00–10:00" za časovno okno prevzema ali vračila, ali samo uro, če okno
   /// nima konca ali se konča ob začetku (točna ura).
   static String timeRange(DateTime? start, DateTime? end) {
     if (start == null) return '—';
+    if (isAllDay(start, end)) return 'ura ni dogovorjena';
     if (end == null || end == start) return time(start);
     return '${time(start)}–${time(end)}';
   }

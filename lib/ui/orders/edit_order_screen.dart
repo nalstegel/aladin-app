@@ -47,6 +47,9 @@ class _EditOrderScreenState extends ConsumerState<EditOrderScreen> {
   late final Set<String> _orderExtraNames;
   final _search = TextEditingController();
   late final TextEditingController _notes;
+
+  /// Naslov TEGA naročila; lahko je drugačen od naslova v profilu stranke.
+  late final TextEditingController _address;
   bool _pickingCustomer = false;
   bool _showAllCustomers = false;
 
@@ -60,10 +63,11 @@ class _EditOrderScreenState extends ConsumerState<EditOrderScreen> {
     _handover = order.handover;
     _customer = state.customer(order.customerId);
     _pickupDate = order.pickupAt ?? DateTime.now().add(const Duration(days: 1));
-    _pickupStart = order.pickupAt == null
+    final allDay = Fmt.isAllDay(order.pickupAt, order.pickupWindowEnd);
+    _pickupStart = order.pickupAt == null || allDay
         ? null
         : TimeOfDay.fromDateTime(order.pickupAt!);
-    _pickupEnd = order.pickupWindowEnd == null
+    _pickupEnd = order.pickupWindowEnd == null || allDay
         ? null
         : TimeOfDay.fromDateTime(order.pickupWindowEnd!);
     _deliveryAt = order.deliveryAt;
@@ -72,12 +76,14 @@ class _EditOrderScreenState extends ConsumerState<EditOrderScreen> {
     _deliveryFee = order.deliveryFee;
     _orderExtraNames = {for (final e in order.orderExtras) e.name};
     _notes = TextEditingController(text: order.notes);
+    _address = TextEditingController(text: order.customerAddress);
   }
 
   @override
   void dispose() {
     _search.dispose();
     _notes.dispose();
+    _address.dispose();
     super.dispose();
   }
 
@@ -111,10 +117,25 @@ class _EditOrderScreenState extends ConsumerState<EditOrderScreen> {
                 ),
             ],
             selected: {_channel},
-            onSelectionChanged: (s) => setState(() => _channel = s.first),
+            onSelectionChanged: (s) => setState(() {
+              _channel = s.first;
+              if (_address.text.trim().isEmpty) {
+                _address.text = _customer?.fullAddress ?? '';
+              }
+            }),
           ),
           const SectionHeader('Stranka'),
           _customerSection(),
+          if (_channel != OrderChannel.dropoff) ...[
+            const SizedBox(height: 10),
+            TextField(
+              controller: _address,
+              textCapitalization: TextCapitalization.words,
+              decoration: const InputDecoration(
+                labelText: 'Naslov za to naročilo',
+              ),
+            ),
+          ],
           const SectionHeader('Termini'),
           _dates(),
           const SectionHeader(
@@ -291,6 +312,7 @@ class _EditOrderScreenState extends ConsumerState<EditOrderScreen> {
             padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
             onTap: () => setState(() {
               _customer = c;
+              _address.text = c.fullAddress;
               _pickingCustomer = false;
             }),
             child: Row(
@@ -355,6 +377,7 @@ class _EditOrderScreenState extends ConsumerState<EditOrderScreen> {
     if (created != null) {
       setState(() {
         _customer = created;
+        _address.text = created.fullAddress;
         _pickingCustomer = false;
       });
     }
@@ -493,8 +516,13 @@ class _EditOrderScreenState extends ConsumerState<EditOrderScreen> {
   void _submit() {
     final repo = ref.read(repositoryProvider.notifier);
     final includePickup = _channel != OrderChannel.dropoff;
-    final pickupAt = includePickup ? _pickupAt : null;
-    final pickupWindowEnd = includePickup ? _pickupWindowEnd : null;
+    // Dan brez ure ostane dan brez ure (ne izgine ob urejanju).
+    final allDay = _pickupStart == null &&
+        Fmt.isAllDay(_original.pickupAt, _original.pickupWindowEnd);
+    final slot = allDay ? allDaySlot(_pickupDate) : null;
+    final pickupAt = includePickup ? (slot?.start ?? _pickupAt) : null;
+    final pickupWindowEnd =
+        includePickup ? (slot?.end ?? _pickupWindowEnd) : null;
     final deliveryAt =
         _handover == HandoverMode.weDeliver ? _deliveryAt : null;
     final deliveryWindowEnd = deliveryAt == null ? null : _deliveryWindowEnd;
@@ -516,7 +544,7 @@ class _EditOrderScreenState extends ConsumerState<EditOrderScreen> {
       customerId: _customer!.id,
       customerName: _customer!.name,
       customerPhone: _customer!.phone,
-      customerAddress: _customer!.fullAddress,
+      customerAddress: _address.text.trim(),
       pickupAt: pickupAt,
       clearPickupAt: pickupAt == null,
       pickupWindowEnd: pickupWindowEnd,

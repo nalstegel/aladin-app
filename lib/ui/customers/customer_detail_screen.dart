@@ -70,6 +70,13 @@ class CustomerDetailScreen extends ConsumerWidget {
                     valueAlign: TextAlign.left,
                     valueFlex: 2,
                   ),
+                for (final a in c.otherAddresses)
+                  DetailRow(
+                    'Drug naslov',
+                    a.full,
+                    valueAlign: TextAlign.left,
+                    valueFlex: 2,
+                  ),
                 if (c.taxId.isNotEmpty) DetailRow('Davčna', c.taxId),
                 if (c.contactPerson.isNotEmpty)
                   DetailRow('Kontakt', c.contactPerson),

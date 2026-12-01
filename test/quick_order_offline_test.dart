@@ -110,7 +110,7 @@ void main() {
 
     await tester.enterText(input('Telefon'), '031 999 888');
     await tester.pump();
-    await tester.enterText(input('Ime nove stranke'), 'Andria Mašulovič');
+    await tester.enterText(input('Ime stranke'), 'Andria Mašulovič');
     await tester.pump();
     await tester.tap(find.textContaining('Ustvari naročilo'));
     await tester.pump();

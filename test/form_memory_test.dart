@@ -146,7 +146,7 @@ void main() {
     expect(files.readAll('forms'), isEmpty);
     await tester.enterText(input('Telefon'), '031 222 333');
     await tester.pump();
-    await tester.enterText(input('Ime nove stranke'), 'Miha Erzar');
+    await tester.enterText(input('Ime stranke'), 'Miha Erzar');
     await tester.pump();
 
     await show(tester, _killed(files), card);
@@ -154,7 +154,7 @@ void main() {
     expect(find.text('Miha Erzar'), findsOneWidget);
     expect(find.text(note), findsOneWidget);
 
-    await tester.enterText(input('Ime nove stranke'), '');
+    await tester.enterText(input('Ime stranke'), '');
     await tester.enterText(input('Telefon'), '');
     await tester.pump();
   });

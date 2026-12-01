@@ -1544,6 +1544,26 @@ zapisa in zbirko `history`), `test/sync_test.dart`, `test/sync_banner_test.dart`
 - Point-in-time recovery (7 dni) in dnevne varnostne kopije (30 dni) so vklopljene
   (preverjeno 2026-12-01). Povrnejo samo to, kar je prišlo na strežnik.
 
+### 4.21 — Hiter vnos: obstoječe stranke in naslovi — DONE v kodi (2026-12-01)
+Po lastnikovem opisu „Hiter vnos naročila – obstoječe stranke". ⚑ = odločitev agenta.
+
+- **Iskanje** (`data/customer_search.dart`): po telefonu (od 3 števk, +386/00386/0 je
+  isto) ali imenu (od 2 znakov, brez šumnikov, poljuben vrstni red); do 5 zadetkov.
+  Klik izbere: „Izbrana stranka: …", Zamenjaj. ⚑ Nove stranke z natanko isto številko
+  ni mogoče ustvariti, dokler ni potrjeno „To je nova stranka".
+- **Naš prevzem**: naslov stranke je v poljih in ga je mogoče spremeniti. Več naslovov
+  (`Customer.otherAddresses`, naslovi s prejšnjih naročil): izbira + „Drug naslov".
+  Nov naslov se doda stranki; profilnega ne zamenja (prazen profil ga dobi).
+- **Naslov je last naročila**: `createOrder(address:)`, `OrderDraft.address`, polje v Uredi
+  naročilo. `updateCustomer` ga uskladi samo, če je enak staremu naslovu profila.
+- **Pripeljano**: polj za naslov ni.
+- **Termin**: v bazi je imelo 24 od 123 Naših prevzemov prazen `pickupAt`, ker se je dan
+  brez ure zavrgel; taka naročila so bila videti kot Pripeljano in jih ni bilo v
+  Prevzemi danes. Izbran dan se zdaj shrani (00:00–23:59 = „ura ni dogovorjena",
+  `allDaySlot`). ⚑ Če dneva nihče ne izbere, naročilo ostane brez termina, kartica pa
+  pove „Naš prevzem · termin ni dogovorjen". Starih 24 naročil ni spremenjenih.
+- Celotni obrazec Novo naročilo ni spremenjen. Testi: `test/quick_order_customer_test.dart`.
+
 ## 6. Original spec (verbatim, Slovenian) — ground truth for requirements
 
 Evo, ta slika je približno vizualizacija tega, kar imam v mislih. Na izi bi

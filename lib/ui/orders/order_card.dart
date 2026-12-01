@@ -162,7 +162,9 @@ class OrderCard extends ConsumerWidget {
           Icons.schedule,
           order.pickupAt != null
               ? _pickupSlot()
-              : 'Sprejeto ${Fmt.dateShort(order.createdAt)}',
+              : order.channel == OrderChannel.delivery
+                  ? 'Naš prevzem · termin ni dogovorjen'
+                  : 'Sprejeto ${Fmt.dateShort(order.createdAt)}',
         ),
         if (order.customerAddress.isNotEmpty) ...[
           const SizedBox(height: 4),
@@ -203,6 +205,11 @@ class OrderCard extends ConsumerWidget {
           // Dostava ima dogovorjen termin, za katerega delavec še gre ven.
           text = '${Fmt.timeRange(order.pickupAt, order.pickupWindowEnd)} · '
               '${order.customerAddress}';
+        } else if (order.channel == OrderChannel.delivery) {
+          text = [
+            'Naš prevzem · termin ni dogovorjen',
+            if (order.customerAddress.isNotEmpty) order.customerAddress,
+          ].join(' · ');
         } else {
           // Brez termina (npr. Pripeljano) je pomembnejši rok naročila.
           text = order.dueAt == null

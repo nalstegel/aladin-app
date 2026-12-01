@@ -4,6 +4,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../core/address.dart';
 import '../../core/format.dart';
 import '../../core/theme.dart';
+import '../../data/customer_search.dart';
 import '../../data/order_drafts.dart';
 import '../../data/providers.dart';
 import '../../models/customer.dart';
@@ -13,6 +14,7 @@ import '../orders/new_order_screen.dart';
 import '../orders/number_reservation.dart';
 import '../orders/pickup_sheet.dart';
 import '../widgets/common.dart';
+import '../widgets/extra_choice.dart';
 import '../widgets/form_memory.dart';
 import '../widgets/delivery_fee_stepper.dart';
 import '../widgets/pickup_window_picker.dart';
@@ -39,14 +41,18 @@ class _QuickOrderCardState extends ConsumerState<QuickOrderCard>
   final _city = TextEditingController(text: 'Ljubljana');
 
   Customer? _customer;
-  // Uporabnik je izrecno potrdil "nova stranka" — skrije seznam ujemanj po
-  // telefonu, tudi če se telefon delno ujema z obstoječo stranko.
+  // Uporabnik je izrecno potrdil "nova stranka" — skrije seznam ujemanj, dokler
+  // ne spremeni telefona ali imena.
   bool _forceNewCustomer = false;
   OrderChannel _channel = OrderChannel.dropoff;
   OrderLocation _location = OrderLocation.ljubljana;
   int _itemCount = 1;
   double _deliveryFee = 0;
   DateTime _pickupDate = DateTime.now();
+
+  /// Dan je izbral človek; sicer naročilo nima termina (današnji datum je samo
+  /// predlog).
+  bool _dateChosen = false;
   TimeOfDay? _pickupStart;
   TimeOfDay? _pickupEnd;
 
@@ -58,7 +64,7 @@ class _QuickOrderCardState extends ConsumerState<QuickOrderCard>
     restoreForm();
     // Ta polja nimajo svojega setState.
     for (final c in [_street, _postal, _city]) {
-      c.addListener(rememberForm);
+      c.addListener(_onAddressEdited);
     }
   }
 
@@ -87,6 +93,7 @@ class _QuickOrderCardState extends ConsumerState<QuickOrderCard>
       'itemCount': _itemCount,
       'deliveryFee': _deliveryFee,
       'pickupDate': _pickupDate.toIso8601String(),
+      'dateChosen': _dateChosen,
       'start': _minutes(_pickupStart),
       'end': _minutes(_pickupEnd),
     };
@@ -118,11 +125,20 @@ class _QuickOrderCardState extends ConsumerState<QuickOrderCard>
     _deliveryFee = (j['deliveryFee'] as num).toDouble();
     final date = DateTime.parse(j['pickupDate'] as String);
     final now = DateTime.now();
-    _pickupDate = date.isBefore(DateTime(now.year, now.month, now.day))
-        ? now
-        : date;
+    final past = date.isBefore(DateTime(now.year, now.month, now.day));
+    _pickupDate = past ? now : date;
+    _dateChosen = !past && (j['dateChosen'] as bool? ?? false);
     _pickupStart = _time(j['start']);
     _pickupEnd = _time(j['end']);
+  }
+
+  /// Ročno popravljen naslov ni več eden od ponujenih.
+  void _onAddressEdited() {
+    if (_linkingAddress) {
+      rememberForm();
+    } else if (mounted) {
+      setState(() {});
+    }
   }
 
   bool _linkingAddress = false;
@@ -154,12 +170,61 @@ class _QuickOrderCardState extends ConsumerState<QuickOrderCard>
     super.dispose();
   }
 
-  bool get _isNewCustomer => _customer == null;
+  List<Customer> get _customers => ref.read(repositoryProvider).customers;
+
+  /// Obstoječa stranka z natanko to številko: nove z isto ne ustvarimo, dokler
+  /// tega kdo izrecno ne potrdi.
+  Customer? get _samePhone =>
+      _forceNewCustomer ? null : customerWithPhone(_customers, _phone.text);
 
   bool get _canSubmit {
     if (_customer != null) return true;
-    return _phone.text.trim().isNotEmpty && _name.text.trim().isNotEmpty;
+    return _phone.text.trim().isNotEmpty &&
+        _name.text.trim().isNotEmpty &&
+        _samePhone == null;
   }
+
+  CustomerAddress get _address => CustomerAddress(
+        street: _street.text.trim(),
+        postalCode: _postal.text.trim(),
+        city: _city.text.trim(),
+      );
+
+  void _setAddress(CustomerAddress a) {
+    // Vsa tri polja skupaj: samodejno dopolnjevanje kraja tu ne velja.
+    _linkingAddress = true;
+    _street.text = a.street;
+    _postal.text = a.postalCode;
+    _city.text = a.city;
+    _linkingAddress = false;
+  }
+
+  void _clearAddress() {
+    final d = defaultAddressFor(_location);
+    _setAddress(CustomerAddress(postalCode: d.postal, city: d.city));
+  }
+
+  List<CustomerAddress> _addressesOf(Customer c) =>
+      addressesOf(c, ref.read(repositoryProvider).orders);
+
+  void _selectCustomer(Customer c) => setState(() {
+        _customer = c;
+        // Kar je bilo vtipkano za iskanje, ni podatek nove stranke.
+        _phone.clear();
+        _name.clear();
+        _forceNewCustomer = false;
+        final known = _addressesOf(c);
+        if (known.isEmpty) {
+          _clearAddress();
+        } else {
+          _setAddress(known.first);
+        }
+      });
+
+  void _unselectCustomer() => setState(() {
+        _customer = null;
+        _clearAddress();
+      });
 
   @override
   Widget build(BuildContext context) {
@@ -207,16 +272,6 @@ class _QuickOrderCardState extends ConsumerState<QuickOrderCard>
       children: [
         const Divider(height: 1),
         const SizedBox(height: 12),
-        TextField(
-          controller: _phone,
-          keyboardType: TextInputType.phone,
-          onChanged: (_) => setState(() => _forceNewCustomer = false),
-          decoration: const InputDecoration(
-            labelText: 'Telefon',
-            prefixIcon: Icon(Icons.phone_outlined),
-          ),
-        ),
-        const SizedBox(height: 10),
         _customerSection(),
         const SizedBox(height: 12),
         const Text('Način', style: TextStyle(fontSize: 13, fontWeight: FontWeight.w700)),
@@ -253,10 +308,12 @@ class _QuickOrderCardState extends ConsumerState<QuickOrderCard>
           selected: {_location},
           onSelectionChanged: (s) => _onLocation(s.first),
         ),
-        if (_channel == OrderChannel.delivery && _isNewCustomer) ...[
+        // Pripeljano naslova ne potrebuje.
+        if (_channel == OrderChannel.delivery) ...[
           const SizedBox(height: 12),
-          const Text('Naslov', style: TextStyle(fontSize: 13, fontWeight: FontWeight.w700)),
+          const Text('Naslov prevzema', style: TextStyle(fontSize: 13, fontWeight: FontWeight.w700)),
           const SizedBox(height: 6),
+          ..._addressChoices(),
           TextField(
             controller: _street,
             textCapitalization: TextCapitalization.words,
@@ -290,14 +347,26 @@ class _QuickOrderCardState extends ConsumerState<QuickOrderCard>
           const SizedBox(height: 6),
           PickupWindowPicker(
             date: _pickupDate,
-            onDateChanged: (d) => setState(() => _pickupDate = d),
+            onDateChanged: (d) => setState(() {
+              _pickupDate = d;
+              _dateChosen = true;
+            }),
             start: _pickupStart,
             end: _pickupEnd,
             onWindowChanged: (start, end) => setState(() {
               _pickupStart = start;
               _pickupEnd = end;
+              _dateChosen = true;
             }),
           ),
+          if (!_dateChosen)
+            const Padding(
+              padding: EdgeInsets.only(top: 6),
+              child: Text(
+                'Termin ni izbran: naročilo bo brez datuma prevzema.',
+                style: TextStyle(fontSize: 12, color: AppColors.textMuted),
+              ),
+            ),
           const SizedBox(height: 12),
           DeliveryFeeStepper(
             value: _deliveryFee,
@@ -356,71 +425,46 @@ class _QuickOrderCardState extends ConsumerState<QuickOrderCard>
   }
 
   Widget _customerSection() {
-    if (_customer != null) {
-      final c = _customer!;
-      return AppCard(
-        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-        child: Row(
-          children: [
-            CircleAvatar(
-              radius: 16,
-              backgroundColor: AppColors.primary.withValues(alpha: 0.12),
-              child: Text(
-                c.initials,
-                style: const TextStyle(
-                  color: AppColors.primary,
-                  fontSize: 12,
-                  fontWeight: FontWeight.w800,
-                ),
-              ),
-            ),
-            const SizedBox(width: 10),
-            Expanded(
-              child: Text(
-                c.name,
-                style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w700),
-              ),
-            ),
-            TextButton(
-              onPressed: () => setState(() => _customer = null),
-              child: const Text('Zamenjaj'),
-            ),
-          ],
-        ),
-      );
-    }
+    final c = _customer;
+    if (c != null) return _selectedCustomer(c);
 
-    final digits = _phone.text.replaceAll(RegExp(r'\D'), '');
-    final all = ref.watch(repositoryProvider).customers;
-    final matches = digits.length < 3 || _forceNewCustomer
+    ref.watch(repositoryProvider.select((s) => s.customers));
+    final matches = _forceNewCustomer
         ? const <Customer>[]
-        : all
-            .where((c) => c.phone.replaceAll(RegExp(r'\D'), '').contains(digits))
-            .take(3)
-            .toList();
+        : matchCustomers(_customers, phone: _phone.text, name: _name.text);
+    final same = _samePhone;
 
-    if (matches.isNotEmpty) {
-      return Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          for (final c in matches) ...[
-            AppCard(
-              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-              onTap: () => setState(() => _customer = c),
-              child: Row(
-                children: [
-                  const Icon(Icons.person_outline,
-                      size: 16, color: AppColors.textMuted),
-                  const SizedBox(width: 8),
-                  Expanded(
-                    child: Text(
-                      '${c.name} · ${c.phone}',
-                      style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600),
-                    ),
-                  ),
-                ],
-              ),
-            ),
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        TextField(
+          controller: _phone,
+          keyboardType: TextInputType.phone,
+          onChanged: (_) => setState(() => _forceNewCustomer = false),
+          decoration: const InputDecoration(
+            labelText: 'Telefon',
+            prefixIcon: Icon(Icons.phone_outlined),
+          ),
+        ),
+        const SizedBox(height: 10),
+        TextField(
+          controller: _name,
+          textCapitalization: TextCapitalization.words,
+          onChanged: (_) => setState(() => _forceNewCustomer = false),
+          decoration: const InputDecoration(
+            labelText: 'Ime stranke',
+            prefixIcon: Icon(Icons.person_outline),
+          ),
+        ),
+        if (matches.isNotEmpty) ...[
+          const SizedBox(height: 10),
+          const Text(
+            'Obstoječe stranke',
+            style: TextStyle(fontSize: 13, fontWeight: FontWeight.w700),
+          ),
+          const SizedBox(height: 6),
+          for (final m in matches) ...[
+            _matchTile(m),
             const SizedBox(height: 6),
           ],
           TextButton.icon(
@@ -428,24 +472,135 @@ class _QuickOrderCardState extends ConsumerState<QuickOrderCard>
             icon: const Icon(Icons.person_add_alt, size: 16),
             label: const Text('To je nova stranka'),
           ),
+          if (same != null)
+            const Text(
+              'Stranka s to številko že obstaja. Izberite jo ali potrdite, da '
+              'gre za novo.',
+              style: TextStyle(fontSize: 12, color: AppColors.textMuted),
+            ),
         ],
-      );
-    }
+      ],
+    );
+  }
 
-    return TextField(
-      controller: _name,
-      textCapitalization: TextCapitalization.words,
-      onChanged: (_) => setState(() {}),
-      decoration: const InputDecoration(
-        labelText: 'Ime nove stranke',
-        prefixIcon: Icon(Icons.person_add_alt),
+  Widget _matchTile(Customer c) {
+    final details = [c.phone, c.fullAddress].where((e) => e.isNotEmpty);
+    return AppCard(
+      key: ValueKey('stranka-${c.id}'),
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+      onTap: () => _selectCustomer(c),
+      child: Row(
+        children: [
+          const Icon(Icons.person_outline,
+              size: 16, color: AppColors.textMuted),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  c.name,
+                  style: const TextStyle(
+                    fontSize: 13,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+                if (details.isNotEmpty)
+                  Text(
+                    details.join(' · '),
+                    style: const TextStyle(
+                      fontSize: 12,
+                      color: AppColors.textMuted,
+                    ),
+                  ),
+              ],
+            ),
+          ),
+        ],
       ),
     );
   }
 
+  Widget _selectedCustomer(Customer c) => AppCard(
+        accent: AppColors.ready,
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+        child: Row(
+          children: [
+            const Icon(Icons.check_circle, color: AppColors.ready, size: 22),
+            const SizedBox(width: 10),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    'Izbrana stranka: ${c.name}',
+                    style: const TextStyle(
+                      fontSize: 14,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                  if (c.phone.isNotEmpty)
+                    Text(
+                      c.phone,
+                      style: const TextStyle(
+                        fontSize: 12,
+                        color: AppColors.textMuted,
+                      ),
+                    ),
+                ],
+              ),
+            ),
+            TextButton(
+              onPressed: _unselectCustomer,
+              child: const Text('Zamenjaj'),
+            ),
+          ],
+        ),
+      );
+
+  /// Izbira med naslovi stranke, kadar jih je več. Izbran naslov napolni polja
+  /// spodaj, kjer ga je mogoče še spremeniti.
+  List<Widget> _addressChoices() {
+    final c = _customer;
+    if (c == null) return const [];
+    final known = _addressesOf(c);
+    if (known.isEmpty) {
+      return const [
+        Padding(
+          padding: EdgeInsets.only(bottom: 8),
+          child: Text(
+            'Stranka še nima shranjenega naslova.',
+            style: TextStyle(fontSize: 12, color: AppColors.textMuted),
+          ),
+        ),
+      ];
+    }
+    if (known.length < 2) return const [];
+    return [
+      for (final a in known) ...[
+        SizedBox(
+          width: double.infinity,
+          child: ChoiceTile(
+            label: a.full,
+            selected: a.full == _address.full,
+            onTap: () => setState(() => _setAddress(a)),
+          ),
+        ),
+        const SizedBox(height: 6),
+      ],
+      TextButton.icon(
+        onPressed: () => setState(_clearAddress),
+        icon: const Icon(Icons.add_location_alt_outlined, size: 16),
+        label: const Text('Drug naslov'),
+      ),
+    ];
+  }
+
   /// Pošta in kraj sledita območju, dokler ju kdo ne vpiše ročno.
   void _onLocation(OrderLocation location) {
-    final follow = isDefaultAddress(_postal.text, _city.text);
+    // Naslova izbrane stranke menjava regije ne spremeni.
+    final follow = isDefaultAddress(_postal.text, _city.text) &&
+        (_customer == null || _street.text.trim().isEmpty);
     setState(() => _location = location);
     if (!follow) return;
     final d = defaultAddressFor(location);
@@ -461,40 +616,59 @@ class _QuickOrderCardState extends ConsumerState<QuickOrderCard>
     if (_submitting) return;
     final repo = ref.read(repositoryProvider.notifier);
 
+    // Vse, kar določa naročilo, velja, kot je bilo ob dotiku: med čakanjem na
+    // številko se izbira ne sme spremeniti.
+    final channel = _channel;
+    final location = _location;
+    final itemCount = _itemCount;
+    final delivery = channel == OrderChannel.delivery;
+    final address = _address;
+
     setState(() => _submitting = true);
-    final seq = await tryReserveOrderSeq(ref, _location);
+    final seq = await tryReserveOrderSeq(ref, location);
     if (!mounted) return;
     setState(() => _submitting = false);
 
-    final handover = _channel == OrderChannel.dropoff
-        ? HandoverMode.customerCollects
-        : HandoverMode.weDeliver;
+    final handover =
+        delivery ? HandoverMode.weDeliver : HandoverMode.customerCollects;
 
-    final customer = _customer ??
-        repo.createCustomer(
-          type: CustomerType.private,
-          name: _name.text,
-          phone: _phone.text,
-          address: _channel == OrderChannel.delivery ? _street.text : '',
-          city: _channel == OrderChannel.delivery ? _city.text : '',
-          postalCode: _channel == OrderChannel.delivery ? _postal.text : '',
-        );
+    final picked = _customer;
+    final customer = picked == null
+        ? repo.createCustomer(
+            type: CustomerType.private,
+            name: _name.text,
+            phone: _phone.text,
+            address: delivery ? address.street : '',
+            city: delivery ? address.city : '',
+            postalCode: delivery ? address.postalCode : '',
+          )
+        // Najnovejši podatki stranke, ne kopija ob izbiri.
+        : ref.read(repositoryProvider).customer(picked.id) ?? picked;
 
     // Zapomni si ustvarjeno stranko: ponovni poskus je ne sme podvojiti.
     setState(() => _customer = customer);
 
-    final pickupAt = _channel == OrderChannel.delivery && _pickupStart != null
-        ? DateTime(_pickupDate.year, _pickupDate.month, _pickupDate.day,
-            _pickupStart!.hour, _pickupStart!.minute)
-        : null;
-    final pickupWindowEnd =
-        _channel == OrderChannel.delivery && _pickupEnd != null
-            ? DateTime(_pickupDate.year, _pickupDate.month, _pickupDate.day,
-                _pickupEnd!.hour, _pickupEnd!.minute)
-            : null;
+    // Ulica je obvezni del naslova: sama privzeta pošta in kraj nista naslov.
+    final orderAddress =
+        delivery && address.street.isNotEmpty ? address.full : null;
+    if (orderAddress != null) repo.rememberAddress(customer.id, address);
+
+    DateTime? pickupAt;
+    DateTime? pickupWindowEnd;
+    if (delivery && _pickupStart != null) {
+      DateTime at(TimeOfDay t) => DateTime(_pickupDate.year, _pickupDate.month,
+          _pickupDate.day, t.hour, t.minute);
+      pickupAt = at(_pickupStart!);
+      pickupWindowEnd = _pickupEnd == null ? null : at(_pickupEnd!);
+    } else if (delivery && _dateChosen) {
+      // Samo dan: prej se je brez ure izgubil tudi dan.
+      final day = allDaySlot(_pickupDate);
+      pickupAt = day.start;
+      pickupWindowEnd = day.end;
+    }
 
     final dueAt = DateTime.now().add(const Duration(days: 7));
-    final deliveryFee = _channel == OrderChannel.delivery ? _deliveryFee : 0.0;
+    final deliveryFee = delivery ? _deliveryFee : 0.0;
 
     WorkOrder? order;
     if (seq == null) {
@@ -507,28 +681,30 @@ class _QuickOrderCardState extends ConsumerState<QuickOrderCard>
           id: OrderDraftsNotifier.newId(),
           at: DateTime.now(),
           customer: customer,
-          location: _location,
-          channel: _channel,
+          location: location,
+          channel: channel,
           handover: handover,
-          itemCount: _itemCount,
+          itemCount: itemCount,
           pickupAt: pickupAt,
           pickupWindowEnd: pickupWindowEnd,
           dueAt: dueAt,
           deliveryFee: deliveryFee,
+          address: orderAddress,
         ),
       );
       if (!saved) return;
     } else {
       order = repo.createOrder(
         customer: customer,
-        location: _location,
-        channel: _channel,
+        location: location,
+        channel: channel,
         handover: handover,
-        itemCount: _itemCount,
+        itemCount: itemCount,
         pickupAt: pickupAt,
         pickupWindowEnd: pickupWindowEnd,
         dueAt: dueAt,
         deliveryFee: deliveryFee,
+        address: orderAddress,
         reservedSeq: seq,
       );
     }
@@ -537,14 +713,14 @@ class _QuickOrderCardState extends ConsumerState<QuickOrderCard>
       formRestored = false;
       _phone.clear();
       _name.clear();
-      _street.clear();
-      _postal.text = defaultAddressFor(_location).postal;
-      _city.text = defaultAddressFor(_location).city;
+      _clearAddress();
       _customer = null;
       _forceNewCustomer = false;
       _channel = OrderChannel.dropoff;
       _itemCount = 1;
       _deliveryFee = 0;
+      _pickupDate = DateTime.now();
+      _dateChosen = false;
       _pickupStart = null;
       _pickupEnd = null;
     });

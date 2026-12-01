@@ -30,6 +30,7 @@ class OrderDraft {
     this.dueAt,
     this.deliveryFee = 0,
     this.notes = '',
+    this.address,
     this.seq,
     this.orderId,
   });
@@ -48,6 +49,9 @@ class OrderDraft {
   final DateTime? dueAt;
   final double deliveryFee;
   final String notes;
+
+  /// Naslov za to naročilo; null = naslov iz profila stranke.
+  final String? address;
 
   /// Številka, ki jo je strežnik že dodelil (zapisana PRED ustvarjanjem, da
   /// zaprtje aplikacije vmes ne ustvari dveh naročil).
@@ -74,6 +78,7 @@ class OrderDraft {
         dueAt: dueAt,
         deliveryFee: deliveryFee,
         notes: notes,
+        address: address,
         seq: clearSeq ? null : (seq ?? this.seq),
         orderId: orderId ?? this.orderId,
       );
@@ -93,6 +98,7 @@ class OrderDraft {
         'dueAt': dueAt?.toIso8601String(),
         'deliveryFee': deliveryFee,
         'notes': notes,
+        'address': address,
         'seq': seq,
         'orderId': orderId,
       };
@@ -115,6 +121,7 @@ class OrderDraft {
       dueAt: d('dueAt'),
       deliveryFee: (j['deliveryFee'] as num?)?.toDouble() ?? 0,
       notes: j['notes'] as String? ?? '',
+      address: j['address'] as String?,
       seq: j['seq'] as int?,
       orderId: j['orderId'] as String?,
     );
@@ -214,6 +221,7 @@ class OrderDraftsNotifier extends StateNotifier<List<OrderDraft>> {
             dueAt: d.dueAt,
             deliveryFee: d.deliveryFee,
             notes: d.notes,
+            address: d.address,
             reservedSeq: d.seq,
           );
         }

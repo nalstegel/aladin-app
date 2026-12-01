@@ -230,3 +230,9 @@ class _TimeWheelSheetState extends State<_TimeWheelSheet> {
     );
   }
 }
+
+/// Dogovorjen je samo dan prevzema, ne pa ura. Zamuda šele po koncu dneva.
+({DateTime start, DateTime end}) allDaySlot(DateTime day) => (
+      start: DateTime(day.year, day.month, day.day),
+      end: DateTime(day.year, day.month, day.day, 23, 59),
+    );

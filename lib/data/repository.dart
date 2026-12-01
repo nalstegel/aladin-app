@@ -490,19 +490,48 @@ class Repository extends StateNotifier<AppState> {
           ? current
           : Customer.fromJson(merged);
     }
+    final oldAddress = state.customers[i].fullAddress;
     list[i] = customer;
 
-    // Podvojene podatke na naročilih držimo usklajene.
+    // Podvojene podatke na naročilih držimo usklajene. Naročilo z drugim
+    // naslovom (izbranim ob vnosu) svojega obdrži.
     final orders = state.orders
         .map((o) => o.customerId == customer.id
             ? o.copyWith(
                 customerName: customer.name,
                 customerPhone: customer.phone,
-                customerAddress: customer.fullAddress,
+                customerAddress: o.customerAddress == oldAddress
+                    ? customer.fullAddress
+                    : o.customerAddress,
               )
             : o)
         .toList();
     _commit(state.copyWith(customers: list, orders: orders));
+  }
+
+  /// Naslov, vpisan ob naročilu, si zapomni pri stranki: prvi postane naslov
+  /// profila, naslednji so na izbiro. Obstoječega naslova nikoli ne zamenja.
+  void rememberAddress(String customerId, CustomerAddress address) {
+    final c = state.customer(customerId);
+    if (c == null || address.street.trim().isEmpty) return;
+    if (c.address.trim().isEmpty) {
+      updateCustomer(
+        c.copyWith(
+          address: address.street.trim(),
+          postalCode: address.postalCode.trim(),
+          city: address.city.trim(),
+        ),
+        base: c,
+      );
+      return;
+    }
+    final key = foldForSearch(address.full);
+    final known = [c.mainAddress, ...c.otherAddresses];
+    if (known.any((a) => foldForSearch(a.full) == key)) return;
+    updateCustomer(
+      c.copyWith(otherAddresses: [...c.otherAddresses, address]),
+      base: c,
+    );
   }
 
   // ---------------------------------------------------------------- naročila
@@ -523,6 +552,7 @@ class Repository extends StateNotifier<AppState> {
     String notes = '',
     List<String> conditions = const [],
     int? reservedSeq,
+    String? address,
   }) {
     // [reservedSeq] dodeli strežnik (glej [reserveOrderSeq]). Brez njega
     // (testi, shrambe brez strežnika) vzamemo naslednjo številko iz svojega
@@ -548,7 +578,7 @@ class Repository extends StateNotifier<AppState> {
       customerId: customer.id,
       customerName: customer.name,
       customerPhone: customer.phone,
-      customerAddress: customer.fullAddress,
+      customerAddress: address ?? customer.fullAddress,
       itemCount: itemCount,
       pickupAt: pickupAt,
       pickupWindowEnd: pickupWindowEnd,
