@@ -1573,6 +1573,28 @@ Po lastnikovem opisu „Hiter vnos naročila – obstoječe stranke". ⚑ = odlo
   Vrstni red je en sam (premik v Vse se pozna tudi v filtru regije).
 - Ročno mesto v Naročilih velja, dokler je naročilo tam (`_recompute` ga počisti).
 
+### 4.23 — Statistika: nič se ne šteje dvakrat — DONE v kodi (2026-12-01)
+Po lastnikovem opisu „Statistika in promet – popravi logiko". **Nadomešča** v §4.18:
+Pripravljeno = kosi, starost po kosih, „Skupna vrednost odprtih naročil", razrez regije
+in kanala po kosih. ⚑ = odločitev agenta.
+
+- **Eno naročilo, ena vrednost** (`billingFor`), v celoti na enem mestu: V teku →
+  Pripravljeno → Realiziran promet. Arhivirana in preklicana niso nikjer.
+- **Pripravljeno** = cela pripravljena naročila (tudi v Dostavah). Pripravljeni kosi
+  necelih naročil so posebna vrstica v Trenutno delo (⚑, `readyWaitingPieces`).
+- **Proizvodnja** nespremenjena: kos ob PRVEM `ready`, naročilo ob zadnjem kosu. ⚑
+  Proizvedena vrednost = cene kosov (seštevek = po tipu preproge).
+- **Regija in kanal**: naročila, dokončana v obdobju, vsako enkrat s končno vrednostjo
+  (z dostavo, doplačili, minimumom). Zato se ne seštejejo v proizvedeno vrednost.
+- Popravek cene pripravljenega kosa doda nov dogodek `ready`; starost in čas do vrnitve
+  zdaj štejeta od PREHODA v Pripravljeno (`lastEventAt`), ne od popravka.
+- Dvojnik naročila/kosa, kos brez naročila in dve vrsti preprog z istim imenom se ne
+  štejejo dvakrat. Vrnitev brez `completedAt` šteje po kosih. Stranka: „promet" brez
+  preklicanih.
+- **Preverjeno na živih številkah 1. 12.:** promet 18.162,70 € / 246 (enako kot prej —
+  dvojnega štetja v prometu ni bilo), Pripravljeno 792,04 → 741,70 €, V teku 12,76 →
+  63,10 €, regije 6.976,30 → 7.022,00 € (november). Ujema se z neodvisnim izračunom.
+
 ## 6. Original spec (verbatim, Slovenian) — ground truth for requirements
 
 Evo, ta slika je približno vizualizacija tega, kar imam v mislih. Na izi bi

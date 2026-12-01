@@ -1,4 +1,5 @@
 import '../models/enums.dart';
+import '../models/order.dart';
 import '../models/rug_item.dart';
 import 'app_state.dart';
 import 'billing.dart';
@@ -17,6 +18,11 @@ import 'order_phases.dart';
 ///
 /// Naročilo, dokončano 30. 10. in vrnjeno 2. 11., je zato proizvodnja oktobra
 /// in promet novembra.
+///
+/// **Eno naročilo ima eno končno vrednost** (`billingFor`). Status samo odloči,
+/// kje se ta trenutno pokaže: V teku → Pripravljeno → Realiziran promet, vedno
+/// na enem mestu in v celoti. Cene kosov (brez doplačil naročila) se uporabljajo
+/// samo tam, kjer se šteje po kosih: proizvedena vrednost in tip preproge.
 
 /// Pol odprt razpon [from, to) v lokalnem času.
 class StatsRange {
@@ -107,6 +113,7 @@ class DashboardStats {
     required this.shelfM2,
     required this.shelfValue,
     required this.shelfAge,
+    required this.readyWaitingPieces,
     required this.washingPieces,
     required this.dryingPieces,
     required this.producedPieces,
@@ -132,24 +139,28 @@ class DashboardStats {
   double get averageOrder =>
       completedOrders == 0 ? 0 : revenue / completedOrders;
 
-  /// Vrednost vseh odprtih naročil (tudi že pripravljenih kosov) in njihovo
-  /// število.
+  /// Število odprtih naročil (V teku in Pripravljeno) in njihova vrednost.
   final double openValue;
   final int openOrders;
 
-  /// Pripravljeno in še ne vrnjeno — kosi, ne naročila: kos na polici je na
-  /// polici, tudi če njegov sosed še suši. [shelfOrders] so naročila, ki imajo
-  /// vsaj en tak kos.
+  /// Pripravljeno in še ne vrnjeno: cela naročila, v katerih je pripravljen
+  /// zadnji kos. Vrednost je končna vrednost naročila; m² in kosi so njihovi
+  /// pripravljeni kosi.
   final int shelfOrders;
   final int shelfPieces;
   final double shelfM2;
   final double shelfValue;
 
-  /// 0–3 / 4–7 / 8+ dni od zadnjega prehoda kosa v Pripravljeno.
+  /// 0–3 / 4–7 / 8+ dni, odkar je pripravljeno celo naročilo. Vrednost je
+  /// vrednost naročil, zato je vsota enaka [shelfValue].
   final List<AgeBucket> shelfAge;
 
-  /// V teku brez Pripravljeno: odprta naročila minus vrednost kosov na polici.
-  /// Skupaj z [shelfValue] da [openValue].
+  /// Pripravljeni kosi naročil, ki še niso cela pripravljena (naročilo je V
+  /// teku, zato teh kosov ni v [shelfPieces]).
+  final int readyWaitingPieces;
+
+  /// Vrednost odprtih naročil, ki še niso pripravljena. Naročilo je v celoti
+  /// ali tu ali v [shelfValue], nikoli v obeh.
   double get inProgressValue => openValue - shelfValue;
 
   /// Kosi v Čaka pranje in Sušenje (kot zavihka; "Mere in cena" je v Sušenju).
@@ -170,7 +181,9 @@ class DashboardStats {
   final Duration? avgToReturn;
   final int avgToReturnPieces;
 
-  /// Razrez dokončanih kosov v obdobju. Seštevki so enaki Proizvodnji.
+  /// Tip preproge: kosi, dokončani v obdobju, s cenami kosov (seštevek je enak
+  /// Proizvodnji). Regija in kanal: NAROČILA, dokončana v obdobju, vsako enkrat
+  /// s svojo končno vrednostjo.
   final List<GroupStat> byRugType;
   final List<GroupStat> byRegion;
   final List<GroupStat> byChannel;
@@ -186,15 +199,29 @@ DateTime? firstEventAt(RugItem item, RugStatus status) {
   return null;
 }
 
-/// Zadnji dogodek kosa v [status], po možnosti ne po [notAfter].
+/// Kdaj je kos ZADNJIČ prešel v [status] (po možnosti ne po [notAfter]).
+/// Ponoven dogodek v istem statusu (popravek cene) ni prehod.
 DateTime? lastEventAt(RugItem item, RugStatus status, {DateTime? notAfter}) {
   DateTime? found;
+  RugStatus? previous;
   for (final e in item.history) {
-    if (e.status != status) continue;
-    if (notAfter != null && e.at.isAfter(notAfter)) continue;
-    found = e.at;
+    if (notAfter != null && e.at.isAfter(notAfter)) break;
+    if (e.status == status && previous != status) found = e.at;
+    previous = e.status;
   }
   return found;
+}
+
+/// Kdaj je bilo naročilo vrnjeno; null, če tega ni mogoče ugotoviti.
+DateTime? returnedAt(WorkOrder o, List<RugItem> items) {
+  final known = o.completedAt ?? o.returnProof?.returnedAt;
+  if (known != null) return known;
+  DateTime? latest;
+  for (final i in items) {
+    final at = lastEventAt(i, RugStatus.returned);
+    if (at != null && (latest == null || at.isAfter(latest))) latest = at;
+  }
+  return latest;
 }
 
 /// Število koledarskih dni med [from] in [to] (ura se ne šteje).
@@ -225,8 +252,11 @@ DashboardStats computeStats(
   required StatsRange period,
 }) {
   final itemsByOrder = <String, List<RugItem>>{};
+  // Vsak kos in vsako naročilo natanko enkrat, tudi če bi bila v podatkih
+  // dvojnika. Kosi brez naročila se ne štejejo nikjer.
+  final seenItems = <String>{};
   for (final i in state.items) {
-    (itemsByOrder[i.orderId] ??= []).add(i);
+    if (seenItems.add(i.id)) (itemsByOrder[i.orderId] ??= []).add(i);
   }
 
   final month = StatsRange.month(now);
@@ -235,7 +265,7 @@ DashboardStats computeStats(
   var revenue = 0.0, monthRevenue = 0.0, openValue = 0.0;
   var completedOrders = 0, monthOrders = 0, openOrders = 0;
 
-  var shelfOrders = 0, shelfPieces = 0;
+  var shelfOrders = 0, shelfPieces = 0, readyWaiting = 0;
   var shelfM2 = 0.0, shelfValue = 0.0;
   final agePieces = [0, 0, 0];
   final ageValue = [0.0, 0.0, 0.0];
@@ -250,8 +280,11 @@ DashboardStats computeStats(
   var toReadyMicros = 0, toReadyCount = 0;
   var toReturnMicros = 0, toReturnCount = 0;
 
+  final seenOrders = <String>{};
   for (final o in state.orders) {
-    // Arhivirana naročila so izven vsake statistike (§4.15).
+    if (!seenOrders.add(o.id)) continue;
+    // Arhivirana naročila so fizično že zaključena, v aplikaciji pa ne: izven
+    // vsake statistike (§4.15), da se ne štejejo ne zdaj ne dvakrat.
     if (o.isArchived || o.status == OrderStatus.cancelled) continue;
     final items = itemsByOrder[o.id] ?? const <RugItem>[];
     final total = billingFor(o, items).total;
@@ -259,7 +292,7 @@ DashboardStats computeStats(
     if (o.status == OrderStatus.completed) {
       revenue += total;
       completedOrders++;
-      final c = o.completedAt;
+      final c = returnedAt(o, items);
       if (c != null && month.contains(c)) {
         monthRevenue += total;
         monthOrders++;
@@ -269,24 +302,24 @@ DashboardStats computeStats(
       openOrders++;
     }
 
-    var onShelf = false;
+    final onShelf = o.status.isHandoverReady;
+    DateTime? shelfSince;
     DateTime? orderDoneAt; // zadnji prvi "ready" med kosi
     var everyPieceWasReady = items.isNotEmpty;
 
     for (final i in items) {
-      // Zaloga na policah.
+      // Pripravljeno: kosi celih pripravljenih naročil.
       if (i.status == RugStatus.ready) {
-        onShelf = true;
-        shelfPieces++;
-        shelfM2 += i.m2;
-        shelfValue += i.price;
-        final since =
-            lastEventAt(i, RugStatus.ready) ?? o.readyAt ?? i.lastChangeAt;
-        if (since != null) {
-          final days = calendarDaysBetween(since, today);
-          final b = days <= 3 ? 0 : (days <= 7 ? 1 : 2);
-          agePieces[b]++;
-          ageValue[b] += i.price;
+        if (onShelf) {
+          shelfPieces++;
+          shelfM2 += i.m2;
+          final since = lastEventAt(i, RugStatus.ready);
+          if (since != null &&
+              (shelfSince == null || since.isAfter(shelfSince))) {
+            shelfSince = since;
+          }
+        } else {
+          readyWaiting++;
         }
       }
 
@@ -307,16 +340,10 @@ DashboardStats computeStats(
             ..pieces += 1
             ..m2 += i.m2
             ..value += i.price;
-          for (final acc in [
-            byType.putIfAbsent(i.rugTypeName, _Acc.new),
-            byRegion[o.location]!,
-            byChannel[o.channel]!,
-          ]) {
-            acc
-              ..pieces += 1
-              ..m2 += i.m2
-              ..value += i.price;
-          }
+          byType.putIfAbsent(i.rugTypeName, _Acc.new)
+            ..pieces += 1
+            ..m2 += i.m2
+            ..value += i.price;
 
           final pickedUp = firstEventAt(i, RugStatus.awaitingWash);
           if (pickedUp != null && !readyAt.isBefore(pickedUp)) {
@@ -337,29 +364,39 @@ DashboardStats computeStats(
       }
     }
 
-    if (onShelf) shelfOrders++;
+    if (onShelf) {
+      shelfOrders++;
+      shelfValue += total;
+      final since = shelfSince ?? o.readyAt;
+      if (since != null) {
+        final days = calendarDaysBetween(since, today);
+        final b = days <= 3 ? 0 : (days <= 7 ? 1 : 2);
+        agePieces[b] += items.where((i) => i.status == RugStatus.ready).length;
+        ageValue[b] += total;
+      }
+    }
 
     if (everyPieceWasReady &&
         orderDoneAt != null &&
         period.contains(orderDoneAt)) {
-      for (final acc in [
-        produced,
-        byRegion[o.location]!,
-        byChannel[o.channel]!,
-      ]) {
-        acc.orders += 1;
+      produced.orders += 1;
+      for (final acc in [byRegion[o.location]!, byChannel[o.channel]!]) {
+        acc
+          ..orders += 1
+          ..pieces += items.length
+          ..value += total;
       }
     }
   }
 
   // Vrste preprog: najprej šifrant (v vrstnem redu cenika, tudi če je 0), nato
   // imena, ki jih ni več v šifrantu (preimenovana / izbrisana vrsta).
-  final typeLabels = <String>[
+  // Množica: dve vrsti z istim imenom v ceniku sta ena vrstica, ne dvakrat
+  // isti znesek.
+  final typeLabels = <String>{
     for (final t in state.rugTypes) t.name,
-    ...byType.keys.where(
-      (n) => n.isNotEmpty && !state.rugTypes.any((t) => t.name == n),
-    ),
-  ];
+    ...byType.keys.where((n) => n.isNotEmpty),
+  };
   final rugTypeStats = <GroupStat>[
     for (final name in typeLabels) (byType[name] ?? _Acc()).toStat(name),
     if ((byType[''] ?? _Acc()).pieces > 0) byType['']!.toStat('Brez vrste'),
@@ -387,6 +424,7 @@ DashboardStats computeStats(
     ],
     washingPieces: washing,
     dryingPieces: drying,
+    readyWaitingPieces: readyWaiting,
     producedPieces: produced.pieces,
     producedOrders: produced.orders,
     producedM2: produced.m2,
@@ -407,7 +445,6 @@ DashboardStats computeStats(
       for (final c in OrderChannel.values)
         // B2B se pokaže samo, če ima podatke: ticket primerja dva kanala.
         if (c != OrderChannel.b2b ||
-            byChannel[c]!.pieces > 0 ||
             byChannel[c]!.orders > 0)
           byChannel[c]!.toStat(channelLabel(c)),
     ],

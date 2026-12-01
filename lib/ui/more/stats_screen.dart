@@ -115,7 +115,7 @@ class _StatsScreenState extends ConsumerState<StatsScreen> {
             StatTile(
               value: Fmt.money(stats.inProgressValue),
               label: 'V teku',
-              caption: 'še ni pripravljeno',
+              caption: 'naročila, ki še niso pripravljena',
               color: AppColors.awaitingWash,
               icon: Icons.autorenew,
             ),
@@ -125,7 +125,7 @@ class _StatsScreenState extends ConsumerState<StatsScreen> {
             StatTile(
               value: Fmt.money(stats.shelfValue),
               label: 'Pripravljeno',
-              caption: 'še ni vrnjeno',
+              caption: 'cela naročila, še ne vrnjena',
               color: AppColors.ready,
               icon: Icons.check_circle_outline,
             ),
@@ -141,7 +141,8 @@ class _StatsScreenState extends ConsumerState<StatsScreen> {
           const SectionHeader(
             'Pripravljeno na policah',
             subtitle:
-                'Vsi pripravljeni kosi, ki še niso vrnjeni (tudi v Dostavah)',
+                'Cela pripravljena naročila, ki še niso vrnjena (tudi v '
+                'Dostavah)',
           ),
           AppCard(
             child: Column(
@@ -244,6 +245,7 @@ class _StatsScreenState extends ConsumerState<StatsScreen> {
             StatTile(
               value: Fmt.money(stats.producedValue),
               label: 'Proizvedena vrednost',
+              caption: 'cene kosov',
               color: AppColors.primary,
               icon: Icons.payments_outlined,
             ),
@@ -275,11 +277,16 @@ class _StatsScreenState extends ConsumerState<StatsScreen> {
                       '${Fmt.m2(stats.shelfM2)} · '
                       '${Fmt.money(stats.shelfValue)}',
                 ),
+                if (stats.readyWaitingPieces > 0)
+                  _PipelineRow(
+                    color: AppColors.forRug(RugStatus.ready),
+                    label: 'Pripravljeni, naročilo še ni celo',
+                    value: Fmt.pieces(stats.readyWaitingPieces),
+                  ),
                 const Divider(height: 22),
                 DetailRow(
-                  'Skupna vrednost odprtih naročil '
-                  '(${Fmt.orders(stats.openOrders)})',
-                  Fmt.money(stats.openValue),
+                  'Odprta naročila',
+                  Fmt.orders(stats.openOrders),
                   strong: true,
                 ),
                 const SizedBox(height: 4),
@@ -336,9 +343,11 @@ class _StatsScreenState extends ConsumerState<StatsScreen> {
           const Padding(
             padding: EdgeInsets.fromLTRB(4, 10, 4, 0),
             child: _Caption(
-              'Razrez zajema kose, ki so v obdobju prešli v Pripravljeno. '
-              'Naročilo je dokončano, ko je to storil zadnji kos; promet pa '
-              'se šteje šele ob vračilu.',
+              'Po tipu preproge: kosi, ki so v obdobju prvič prešli v '
+              'Pripravljeno, s ceno kosa. Po regiji in kanalu: naročila, '
+              'katerih zadnji kos je bil pripravljen v obdobju, vsako enkrat '
+              's končno vrednostjo (z dostavo in doplačili). Promet se šteje '
+              'šele ob vračilu.',
             ),
           ),
         ],

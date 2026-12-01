@@ -401,7 +401,7 @@ void main() {
   });
 
   group('pripravljeno na policah', () {
-    test('counts pieces on the shelf, also from a half-ready order', () {
+    test('counts whole ready orders; a half-ready order is still V teku', () {
       final s = world(
         [
           order('LJ-1', OrderStatus.inProduction, count: 2),
@@ -451,60 +451,67 @@ void main() {
       );
       final r = stats(s);
 
-      expect(r.shelfPieces, 3);
-      expect(r.shelfOrders, 2);
-      expect(r.shelfM2, closeTo(12, 0.001));
-      expect(r.shelfValue, closeTo(180, 0.001));
+      expect(r.shelfPieces, 2);
+      expect(r.shelfOrders, 1);
+      expect(r.shelfM2, closeTo(8, 0.001));
+      expect(r.shelfValue, closeTo(120, 0.001));
+      expect(r.inProgressValue, closeTo(60, 0.001));
+      expect(r.readyWaitingPieces, 1);
     });
 
-    test(
-      'age buckets use calendar days since the LAST time it became ready',
-      () {
-        RugItem shelfPiece(
-          int n,
-          DateTime ready, {
-          List<StatusEvent>? before,
-        }) => rug(
-          'LJ-1',
-          n,
-          RugStatus.ready,
-          price: 10,
-          of: 7,
-          history: [...?before, ev(RugStatus.ready, ready)],
+    test('age counts from the last piece of the order; a price correction does '
+        'not make it younger', () {
+      var n = 0;
+      (WorkOrder, RugItem) shelf(List<StatusEvent> history) {
+        final id = 'LJ-${++n}';
+        return (
+          order(id, OrderStatus.awaitingCollection),
+          rug(id, 1, RugStatus.ready, price: 10, history: history),
         );
+      }
 
-        final s = world(
-          [order('LJ-1', OrderStatus.inProduction, count: 7)],
-          [
-            shelfPiece(1, DateTime(2026, 11, 4, 8)), // today -> 0
-            shelfPiece(2, DateTime(2026, 11, 1, 23)), // 3 days -> 0-3
-            shelfPiece(3, DateTime(2026, 10, 31, 6)), // 4 days -> 4-7
-            shelfPiece(4, DateTime(2026, 10, 28, 20)), // 7 days -> 4-7
-            shelfPiece(5, DateTime(2026, 10, 27, 12)), // 8 days -> 8+
-            // Ready long ago, sent back to wash, ready again yesterday.
-            shelfPiece(
-              6,
-              DateTime(2026, 11, 3),
-              before: [
-                ev(RugStatus.ready, at(10, 1)),
-                ev(RugStatus.awaitingWash, at(10, 2)),
-              ],
-            ),
-            shelfPiece(7, DateTime(2026, 9, 1)),
-          ],
-        );
-        final age = stats(s).shelfAge;
+      StatusEvent ready(DateTime d) => ev(RugStatus.ready, d);
+      final rows = [
+        shelf([ready(DateTime(2026, 11, 4, 8))]), // today -> 0
+        shelf([ready(DateTime(2026, 11, 1, 23))]), // 3 days -> 0-3
+        shelf([ready(DateTime(2026, 10, 31, 6))]), // 4 days -> 4-7
+        shelf([ready(DateTime(2026, 10, 28, 20))]), // 7 days -> 4-7
+        // Ready long ago, sent back to wash, ready again yesterday.
+        shelf([
+          ready(at(10, 1)),
+          ev(RugStatus.awaitingWash, at(10, 2)),
+          ready(DateTime(2026, 11, 3)),
+        ]),
+        // Price corrected today: still on the shelf since 1 September.
+        shelf([ready(DateTime(2026, 9, 1)), ready(DateTime(2026, 11, 4, 9))]),
+      ];
+      final r = stats(world(
+        [for (final x in rows) x.$1],
+        [for (final x in rows) x.$2],
+      ));
 
-        expect(age.map((b) => b.label), ['0–3 dni', '4–7 dni', '8+ dni']);
-        expect(age.map((b) => b.pieces), [3, 2, 2]);
-        expect(age.fold<double>(0, (a, b) => a + b.value), closeTo(70, 0.001));
-      },
-    );
+      expect(r.shelfAge.map((b) => b.label), ['0–3 dni', '4–7 dni', '8+ dni']);
+      expect(r.shelfAge.map((b) => b.pieces), [3, 2, 1]);
+      expect(
+        r.shelfAge.fold<double>(0, (a, b) => a + b.value),
+        closeTo(r.shelfValue, 0.001),
+      );
+    });
 
     test('V teku and Pripravljeno add up to all open orders', () {
       final s = world(
-        [order('LJ-1', OrderStatus.inProduction, count: 2, fee: 10)],
         [
+          order('LJ-1', OrderStatus.inProduction, count: 2, fee: 10),
+          order('LJ-2', OrderStatus.awaitingCollection, fee: 5),
+        ],
+        [
+          rug(
+            'LJ-2',
+            1,
+            RugStatus.ready,
+            price: 40,
+            history: madeReady(at(11, 2), at(11, 3)),
+          ),
           rug(
             'LJ-1',
             1,
@@ -519,10 +526,10 @@ void main() {
       );
       final r = stats(s);
 
-      expect(r.openValue, closeTo(70, 0.001), reason: '60 € piece + 10 € fee');
-      expect(r.shelfValue, closeTo(60, 0.001));
-      expect(r.inProgressValue, closeTo(10, 0.001));
-      expect(r.openOrders, 1);
+      expect(r.inProgressValue, closeTo(70, 0.001), reason: 'whole order');
+      expect(r.shelfValue, closeTo(45, 0.001), reason: 'with the fee');
+      expect(r.openValue, closeTo(115, 0.001));
+      expect(r.openOrders, 2);
     });
   });
 
@@ -741,7 +748,8 @@ void main() {
 
       expect(byRegion.map((g) => g.label), ['LJ', 'MB', 'CE', 'DOL']);
       expect(byRegion.map((g) => g.orders), [1, 1, 0, 0]);
-      expect(byRegion.map((g) => g.value), [100, 60, 0, 30]);
+      // DOL-1 is not finished: its ready piece is production, not an order.
+      expect(byRegion.map((g) => g.value), [100, 60, 0, 0]);
     });
 
     test('by channel: Naš prevzem vs Pripeljano; B2B only when used', () {
@@ -749,7 +757,7 @@ void main() {
 
       expect(byChannel.map((g) => g.label), ['Naš prevzem', 'Pripeljano']);
       expect(byChannel.map((g) => g.orders), [1, 1]);
-      expect(byChannel.map((g) => g.value), [90, 100]);
+      expect(byChannel.map((g) => g.value), [60, 100]);
 
       final withB2b = world(
         [
@@ -776,18 +784,14 @@ void main() {
       ]);
     });
 
-    test('every breakdown adds up to the Proizvodnja figures', () {
+    test('types add up to Proizvodnja, regions and channels to the finished '
+        'orders', () {
       final r = stats(s);
 
-      for (final rows in [r.byRugType, r.byRegion, r.byChannel]) {
-        expect(
-          rows.fold<double>(0, (a, g) => a + g.value),
-          closeTo(r.producedValue, 0.001),
-        );
-      }
-      for (final rows in [r.byRegion, r.byChannel]) {
-        expect(rows.fold<int>(0, (a, g) => a + g.orders), r.producedOrders);
-      }
+      expect(
+        r.byRugType.fold<double>(0, (a, g) => a + g.value),
+        closeTo(r.producedValue, 0.001),
+      );
       expect(
         r.byRugType.fold<int>(0, (a, g) => a + g.pieces),
         r.producedPieces,
@@ -796,6 +800,168 @@ void main() {
         r.byRugType.fold<double>(0, (a, g) => a + g.m2),
         closeTo(r.producedM2, 0.001),
       );
+      for (final rows in [r.byRegion, r.byChannel]) {
+        expect(rows.fold<int>(0, (a, g) => a + g.orders), r.producedOrders);
+        expect(rows.fold<double>(0, (a, g) => a + g.value), closeTo(160, 0.001));
+      }
+    });
+  });
+
+  group('nič se ne šteje dvakrat', () {
+    test('an order moves through the displays with one value', () {
+      RugItem piece(int n, RugStatus st, List<StatusEvent> h) =>
+          rug('LJ-1', n, st, price: 40, m2: 2, of: 2, history: h);
+      final done = madeReady(at(11, 1), at(11, 2));
+
+      DashboardStats step(
+        OrderStatus st,
+        RugStatus first,
+        RugStatus second, {
+        DateTime? completed,
+        DateTime? archived,
+      }) => stats(world(
+        [
+          order(
+            'LJ-1',
+            st,
+            count: 2,
+            fee: 7,
+            channel: OrderChannel.delivery,
+            completedAt: completed,
+            archivedAt: archived,
+          ),
+        ],
+        [piece(1, first, done), piece(2, second, done)],
+      ));
+      List<double> where(DashboardStats r) =>
+          [r.inProgressValue, r.shelfValue, r.revenue];
+
+      expect(
+        where(step(
+            OrderStatus.inProduction, RugStatus.ready, RugStatus.drying)),
+        [87, 0, 0],
+      );
+      expect(
+        where(step(
+            OrderStatus.awaitingDelivery, RugStatus.ready, RugStatus.ready)),
+        [0, 87, 0],
+      );
+      final returned = step(
+        OrderStatus.completed,
+        RugStatus.returned,
+        RugStatus.returned,
+        completed: at(11, 3),
+      );
+      expect(where(returned), [0, 0, 87]);
+      expect(returned.monthRevenue, 87);
+      expect(returned.averageOrder, 87);
+      expect(returned.openOrders, 0);
+      expect(returned.shelfOrders + returned.shelfPieces, 0);
+      expect(
+        where(step(
+          OrderStatus.awaitingDelivery,
+          RugStatus.ready,
+          RugStatus.ready,
+          archived: at(11, 3),
+        )),
+        [0, 0, 0],
+      );
+    });
+
+    test('a second wash adds no piece, m², value or order', () {
+      final history = [
+        ...madeReady(at(10, 1), at(10, 5)),
+        ev(RugStatus.awaitingWash, at(11, 1)),
+        ev(RugStatus.drying, at(11, 2)),
+        ev(RugStatus.ready, at(11, 3)),
+      ];
+      final s = world(
+        [order('LJ-1', OrderStatus.awaitingCollection)],
+        [rug('LJ-1', 1, RugStatus.ready, price: 50, m2: 3, history: history)],
+      );
+      final first = stats(s, period: oct);
+      expect(first.producedPieces, 1);
+      expect(first.producedOrders, 1);
+      expect(first.producedValue, 50);
+      final second = stats(s);
+      expect(second.producedPieces, 0);
+      expect(second.producedOrders, 0);
+      expect(second.producedM2, 0);
+      expect(second.producedValue, 0);
+      expect(second.byRegion.fold<double>(0, (a, g) => a + g.value), 0);
+    });
+
+    test('duplicate records and pieces without an order are ignored', () {
+      final o = order('LJ-1', OrderStatus.completed, completedAt: at(11, 3));
+      final i = rug(
+        'LJ-1',
+        1,
+        RugStatus.returned,
+        price: 50,
+        history: madeReady(at(11, 1), at(11, 2)),
+      );
+      final orphan = rug(
+        'LJ-9',
+        1,
+        RugStatus.ready,
+        price: 500,
+        history: madeReady(at(11, 1), at(11, 2)),
+      );
+      final r = stats(world([o, o], [i, i, orphan]));
+      expect(r.revenue, 50);
+      expect(r.completedOrders, 1);
+      expect(r.producedPieces, 1);
+      expect(r.producedValue, 50);
+      expect(r.shelfPieces, 0);
+    });
+
+    test('order-level extras are in the region once, not in the rug types', () {
+      final r = stats(world(
+        [
+          order('LJ-1', OrderStatus.awaitingDelivery, count: 2, fee: 10),
+        ],
+        [
+          rug('LJ-1', 1, RugStatus.ready,
+              price: 30, of: 2, history: madeReady(at(11, 1), at(11, 2))),
+          rug('LJ-1', 2, RugStatus.ready,
+              price: 40,
+              of: 2,
+              type: 'Shaggy',
+              history: madeReady(at(11, 1), at(11, 2))),
+        ],
+      ));
+      expect(r.byRugType.fold<double>(0, (a, g) => a + g.value), 70);
+      expect(r.byRegion.fold<double>(0, (a, g) => a + g.value), 80);
+      expect(r.byChannel.fold<double>(0, (a, g) => a + g.value), 80);
+    });
+
+    test('two rug types with the same name are one row', () {
+      final s = AppState(
+        orders: [order('LJ-1', OrderStatus.awaitingCollection)],
+        items: [
+          rug('LJ-1', 1, RugStatus.ready,
+              price: 30, history: madeReady(at(11, 1), at(11, 2))),
+        ],
+        rugTypes: const [
+          RugType(id: 'a', name: 'Volna', pricePerM2: 15),
+          RugType(id: 'b', name: 'Volna', pricePerM2: 18),
+        ],
+      );
+      expect(stats(s).byRugType.map((g) => g.value), [30]);
+    });
+
+    test('a return without completedAt counts by the pieces', () {
+      final r = stats(world(
+        [order('LJ-1', OrderStatus.completed)],
+        [
+          rug('LJ-1', 1, RugStatus.returned, price: 20, history: [
+            ...madeReady(at(10, 1), at(10, 5)),
+            ev(RugStatus.returned, at(11, 2)),
+          ]),
+        ],
+      ));
+      expect(r.monthRevenue, 20);
+      expect(r.monthOrders, 1);
     });
   });
 

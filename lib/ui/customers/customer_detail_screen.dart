@@ -28,7 +28,10 @@ class CustomerDetailScreen extends ConsumerWidget {
     final open = orders.where((o) => o.status.isOpen).toList();
     final past = orders.where((o) => !o.status.isOpen).toList();
 
-    final totalSpent = past.fold<double>(
+    // Preklicano in arhivirano naročilo ni promet.
+    final totalSpent = past
+        .where((o) => o.status == OrderStatus.completed && !o.isArchived)
+        .fold<double>(
       0,
       (s, o) => s + state.orderTotal(o.id),
     );
